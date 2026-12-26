@@ -157,6 +157,20 @@ impl Radio {
         kind_of(&self.device)
     }
 
+    /// The device as shown to people: without the path of a USRP's image.
+    pub fn label(&self) -> String {
+        let device: Vec<&str> = self
+            .device
+            .split(',')
+            .filter(|p| !p.starts_with("fpga="))
+            .collect();
+        match self.antennas {
+            0 | 1 => device.join(","),
+            // Both inputs are in use, whichever one was named.
+            n => format!("{}, {n} antennas", device[0]),
+        }
+    }
+
     /// Index after `rtl=` / `hackrf=`, when the device is given that way.
     fn index(&self) -> Option<&str> {
         let first = self.device.split(',').next()?;

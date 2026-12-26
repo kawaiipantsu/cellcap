@@ -773,6 +773,7 @@ pub fn run(radio: &Radio, socket: &UdpSocket, hz: u64, opts: &Opts) -> Result<()
     if opts.scan {
         eprintln!("Scanning for neighbouring cells first…");
         let found = scan::scan(
+            "",
             radio,
             socket,
             &opts.bands,

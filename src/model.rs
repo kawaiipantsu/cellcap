@@ -7,7 +7,7 @@
 
 use crate::gsmtap::{self, Cell, Header, Kind};
 use crate::live::{self, Dedup, Tone};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -115,8 +115,8 @@ pub struct FeedLine {
 /// A cell seen during this run, with how often and how strongly.
 #[derive(Debug, Clone)]
 pub struct CellStat {
-    /// Index of the radio that last heard it.
-    pub radio: usize,
+    /// Indexes of the radios that heard it.
+    pub radios: BTreeSet<usize>,
     pub arfcn: u16,
     pub cell: Cell,
     pub signal_dbm: i8,
@@ -235,12 +235,12 @@ impl Model {
             g.cells
                 .entry(key)
                 .and_modify(|c| {
-                    c.radio = radio;
+                    c.radios.insert(radio);
                     c.signal_dbm = header.signal_dbm;
                     c.frames += 1;
                 })
                 .or_insert(CellStat {
-                    radio,
+                    radios: BTreeSet::from([radio]),
                     arfcn: header.arfcn,
                     cell,
                     signal_dbm: header.signal_dbm,
@@ -281,11 +281,12 @@ impl Model {
         g.cells
             .entry(key)
             .and_modify(|c| {
+                c.radios.insert(radio);
                 c.signal_dbm = power_db.round() as i8;
                 c.frames = c.frames.max(frames);
             })
             .or_insert(CellStat {
-                radio,
+                radios: BTreeSet::from([radio]),
                 arfcn,
                 cell,
                 signal_dbm: power_db.round() as i8,
@@ -366,8 +367,9 @@ mod tests {
         assert_eq!((s.counts.frames(), s.counts.written), (2, 5));
         assert_eq!(s.phase, Phase::Capturing);
         assert_eq!(s.channel, "ARFCN 7");
-        // The same cell from both radios is one cell, last heard by the second.
-        assert_eq!((s.cells.len(), s.cells[0].radio), (1, 1));
+        // The same cell from both radios is one cell, heard by both.
+        assert_eq!(s.cells.len(), 1);
+        assert_eq!(s.cells[0].radios, BTreeSet::from([0, 1]));
     }
 
     #[test]

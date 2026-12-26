@@ -25,9 +25,11 @@ mod scan;
 mod simaudit;
 mod spec;
 mod survey;
+mod theme;
 mod tui;
 mod uhd;
 mod ui;
+mod widgets;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -577,6 +579,7 @@ fn main() -> Result<()> {
             let r = radio.live_radio()?;
             let s = socket(r.port)?;
             let found = scan::scan(
+                "",
                 &r,
                 &s,
                 &scan.bands,
@@ -979,7 +982,7 @@ fn main() -> Result<()> {
                 let model = Arc::new(model::Model::new(
                     stations
                         .iter()
-                        .map(|s| (s.name.clone(), s.radio.device.clone()))
+                        .map(|s| (s.name.clone(), s.radio.label()))
                         .collect(),
                     output,
                 ));
@@ -1009,6 +1012,12 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Is this a command line that cellcap understands?
+#[cfg(test)]
+fn accepts(args: &[String]) -> bool {
+    Cli::try_parse_from(std::iter::once("cellcap".to_string()).chain(args.iter().cloned())).is_ok()
 }
 
 /// Run the capture loop on a worker thread and the dashboard on this one.

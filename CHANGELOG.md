@@ -2,6 +2,28 @@
 
 All notable changes to cellcap. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.8.0] — 2026-12-26
+
+### Added
+- **New interface** for the control panel and the dashboard, in the style of torrentdigger: tab pills,
+  tiles, signal bars, a reception graph, and a status line that says what is going on.
+- **Live dashboard** in the control panel: starts a capture on one or two SDRs full screen, and returns
+  to the panel afterwards.
+- **Radios tab**: state, channels, frames and reception over time for each SDR.
+- Dashboard: `/` filters the live feed, `s` sorts the cells, and `Enter` on a capture file summarises it.
+  The Cells tab shows details of the selected cell, including which SDRs hear it.
+- **Colour themes** (`t`), 11 in all, and optional Nerd Font icons (`F2`), remembered in
+  `~/.config/cellcap/ui.conf`.
+- The options form shows the command it will run. `F1` or `?` lists the keys.
+
+### Changed
+- With several SDRs, the scan's progress lines say which one they are about.
+- The dashboard needs a terminal of at least 60×16.
+
+### Fixed
+- The feed's columns stay aligned for long channel and message names.
+- The field guide describes several SDRs, the survey and the new interface.
+
 ## [1.7.0] — 2026-12-26
 
 ### Added

@@ -26,15 +26,21 @@ set its options in a form, and run it — watching the output live, all without 
 Under the hood the panel just runs the same `cellcap` subcommands, so anything here is equally
 available on the command line.
 
+**Live dashboard**, the first entry, starts a capture on one or two SDRs and shows it full screen
+(see [below](#capture-gsm--cellcap-run)); `q` brings you back to the panel.
+
 | | |
 | --- | --- |
-| **Home** — pick a mode | **Configure** — set options |
-| <img src="docs/img/ui-home.png" alt="home menu" width="420"> | <img src="docs/img/ui-form.png" alt="options form" width="420"> |
-| **Run** — live output, scrollable | |
-| <img src="docs/img/ui-run.png" alt="live output" width="420"> | |
+| **Configure** — set options, see the command | **Run** — live output, scrollable |
+| <img src="docs/img/ui-form.png" alt="options form" width="420"> | <img src="docs/img/ui-run.png" alt="live output" width="420"> |
 
 Keys: `↑`/`↓` move · `Enter` configure/run · `←`/`→`/`Space` change an option · type to edit a
-text field · `Esc` back · `s` stop a running capture · `q` / `Ctrl-C` quit.
+text field · `Esc` back · `s` stop a running capture · `F1` help · `F2` settings · `q` / `Ctrl-C` quit.
+
+**Themes.** `t` in the menu or the dashboard (`Ctrl-T` anywhere) goes through the colour themes: styx
+(default), thugsred, tokyonight, catppuccin, gruvbox, nord, dracula, matrix, ember, daylight (light)
+and terminal (your terminal's own colours). `F2` also switches to Nerd Font icons. Both are remembered in
+`~/.config/cellcap/ui.conf`.
 
 ## What it does
 
@@ -151,14 +157,22 @@ cellcap run --arfcn 11 --interactive
 cellcap run --arfcn 11 --interactive --no-write
 ```
 
-**Dashboard (`-i`)** — tabs: *Overview* (channel, phase, counters, cells, dir size), *Live*
-(the rolling decoded feed), *Cells* (ARFCN, **operator**, MCC/MNC/LAC/CID, signal, frames),
-*Captures* (files on disk), *Log*. Move with `Tab`/`←`/`→` or `1`–`5`, press `r` to re-scan for
-cells (picks up ones a first sweep missed), quit with `q`. The footer shows a live status —
-a braille spinner plus what it is doing (*Initialising*, *Scanning for cells*, *Monitoring
-937.2 MHz (ARFCN 11)*, …) — and the *Cells* tab fills in as the scan identifies each cell, so
-there is always something to watch while it sweeps. Subscriber
+**Dashboard (`-i`)** — needs a terminal of at least 60×16. Its tabs:
+
+| Tab | Shows |
+| --- | --- |
+| **1 Overview** | Cells with signal, counters, reception over time, message types, capture and radios. |
+| **2 Live** | The rolling decoded feed. `/` filters it by any text: operator, message, ARFCN, radio. |
+| **3 Cells** | ARFCN, **operator**, MCC/MNC/LAC/CID, signal and frames, with details of the selected one. `s` changes the order. |
+| **4 Radios** | What each SDR is doing and how much it receives. |
+| **5 Captures** | Files on disk. `Enter` summarises one, like `cellcap inspect`. |
+| **6 Log** | What cellcap did, and any warnings. |
+
+Move with `Tab`/`←`/`→` or `1`–`6`. `r` scans again for cells (picks up ones a first sweep missed),
+`t` changes the theme, `?` lists all keys, `q` quits. The bottom line says what it is doing. Subscriber
 identities are named by **kind only** (TMSI/IMSI), never by value.
+
+<p align="center"><img src="docs/img/ui-overview.png" alt="dashboard overview with two SDRs" width="860"></p>
 
 The *Live* feed shows the time, **channel** (BCCH/CCCH/SDCCH/SACCH…), signal, the **decoded event**
 (colour-coded), and its detail — so you can watch activity and confirm it matches Wireshark:
@@ -187,7 +201,7 @@ Wireshark** — the pcap/UDP stream is still what you analyse, and Wireshark is 
 Main options: `--freq`/`--arfcn` (channel; without either, cellcap scans), `--band`, `--cells`,
 `--plmn`, `--dwell`, `--device` (`rtl=0`/`hackrf=0`/`uhd`), `--gain`, `--ppm`, `--output-dir`,
 `--rotate-minutes`/`--rotate-mb`, `--max-total-mb`, `--drop-paging`, `-i`/`--stream`/`--no-write`,
-`--gsmtap-udp`. One SDR receives one channel at a time, so several channels are captured in turn.
+`--gsmtap-udp`. Channels within one SDR's bandwidth are captured together; the rest take turns.
 
 ### Live remote Wireshark — `--gsmtap-udp`
 

@@ -2,27 +2,45 @@
 //!
 //! A home menu lists every cellcap mode; choosing one opens a form of its
 //! options; running it streams the output into a scrollable pane — all without
-//! leaving the UI. Rather than re-enter each command in-process (and nest one
-//! TUI inside another for the live dashboard), the panel runs the *same cellcap
-//! binary* as a child, one subcommand at a time, and shows its output live.
-//! Every feature is therefore reachable from here with nothing special to wire
-//! up per command.
+//! leaving the UI. Rather than re-enter each command in-process, the panel runs
+//! the *same cellcap binary* as a child, one subcommand at a time, and shows its
+//! output live. The live dashboard, a full-screen program itself, gets the
+//! terminal until it ends. Every feature is therefore reachable from here with
+//! nothing special to wire up per command. The look is shared with the dashboard
+//! through [`crate::widgets`].
 
+use crate::theme::Settings;
+use crate::widgets::*;
 use anyhow::{Context, Result};
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyModifiers};
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const ACCENT: Color = Color::Rgb(255, 70, 85); // THUGSred
-const DIM: Color = Color::Rgb(150, 150, 150);
-const GOOD: Color = Color::Rgb(120, 220, 130);
+const HELP: &[(&str, &str)] = &[
+    ("", "Menu"),
+    ("↑↓  Enter", "choose a mode and open its options"),
+    ("q  Esc", "quit"),
+    ("", "Options"),
+    ("↑↓  Tab", "move between options"),
+    ("←→  Space", "change a choice or a switch; type to edit text"),
+    ("Enter", "run the command shown at the bottom"),
+    ("", "Output"),
+    ("↑↓  PgUp/Dn", "scroll; End follows new lines again"),
+    ("s", "stop the command"),
+    ("Esc", "stop it and go back"),
+    ("", "Anywhere"),
+    ("^T", "next colour theme"),
+    ("F2", "settings: theme and icons"),
+    ("F1", "this help"),
+    ("^C", "quit"),
+];
 
 /// How a field turns into command-line arguments.
 #[derive(Clone)]
@@ -61,6 +79,7 @@ impl Field {
     fn shown(&self) -> String {
         match &self.kind {
             Kind::Flag => if self.value == "on" { "● on".into() } else { "○ off".into() },
+            Kind::Choice(_) => format!("‹ {} ›", self.value),
             _ => if self.value.is_empty() { "—".into() } else { self.value.clone() },
         }
     }
@@ -99,11 +118,50 @@ struct Action {
     note: &'static str,
 }
 
+impl Action {
+    /// The arguments that the form currently stands for.
+    fn args(&self) -> Vec<String> {
+        let mut args: Vec<String> = vec![self.cmd.into()];
+        args.extend(self.baked.iter().map(|b| b.to_string()));
+        for f in &self.fields {
+            f.push_args(&mut args);
+        }
+        args
+    }
+
+    /// Draws on the whole terminal itself.
+    fn fullscreen(&self) -> bool {
+        self.baked.contains(&"--interactive")
+    }
+}
+
+/// A command line as one would type it.
+fn typed(args: &[String]) -> String {
+    let quoted = args.iter().map(|a| match a.contains(' ') {
+        true => format!("\"{a}\""),
+        false => a.clone(),
+    });
+    std::iter::once("cellcap".to_string()).chain(quoted).collect::<Vec<_>>().join(" ")
+}
+
 fn actions() -> Vec<Action> {
     let dev = |d| Field::text("--device", "SDR device", d, "gr-osmosdr args: rtl=0, hackrf=0, uhd");
     let modem = Field::text("", "Modem device", "/dev/ttyUSB0", "serial port of the GSM modem (positional)");
     let baud = Field::text("--baud", "Baud", "115200", "serial baud rate");
     vec![
+        Action {
+            cmd: "run", title: "Live dashboard", blurb: "Capture GSM with one or two SDRs and watch it live.",
+            baked: vec!["--interactive"], note: "",
+            fields: vec![
+                Field::text("--radio", "Radio", "uhd cells=4", "device and settings, e.g. uhd cells=4 or hackrf=0 arfcn=7,11"),
+                Field::text("--radio", "Second radio", "", "blank for none, e.g. hackrf=0 band=DCS1800"),
+                Field::choice("--band", "Band", vec!["GSM900", "DCS1800", "GSM850"], "band to scan, unless the radio names one"),
+                Field::text("--gain", "Gain (dB)", "40", "unless the radio names one"),
+                Field::text("--output-dir", "Output dir", "/var/lib/cellcap/captures", "where pcapng files go"),
+                Field::flag("--no-write", "Watch only (don't save)", false, "watch without writing files"),
+                Field::flag("--drop-paging", "Drop paging", false, "leave others' paging identities out"),
+            ],
+        },
         Action {
             cmd: "check", title: "Check", blurb: "Preflight: required tools and an SDR, with ✓/✗.",
             baked: vec![], fields: vec![], note: "",
@@ -220,32 +278,58 @@ impl RunState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
 enum Screen {
     Home,
     Form,
     Running,
 }
 
+enum Popup {
+    None,
+    Help(u16),
+    Settings(usize),
+}
+
 struct App {
+    look: Look,
     actions: Vec<Action>,
     screen: Screen,
-    menu: ListState,
+    /// The chosen action, and the field of its form.
+    sel: usize,
     field: usize,
     run: Option<RunState>,
     /// Lines from the top to hide; None means follow the tail.
     scroll: Option<usize>,
+    popup: Popup,
+    toast: Option<(String, Instant, Color)>,
+    /// A full-screen action was started and waits for the terminal.
+    fullscreen: bool,
+}
+
+impl App {
+    fn new(settings: Settings) -> Self {
+        App {
+            look: Look::new(settings),
+            actions: actions(),
+            screen: Screen::Home,
+            sel: 0,
+            field: 0,
+            run: None,
+            scroll: None,
+            popup: Popup::None,
+            toast: None,
+            fullscreen: false,
+        }
+    }
+
+    fn action(&self) -> &Action {
+        &self.actions[self.sel]
+    }
 }
 
 pub fn run() -> Result<()> {
-    let mut app = App {
-        actions: actions(),
-        screen: Screen::Home,
-        menu: ListState::default().with_selected(Some(0)),
-        field: 0,
-        run: None,
-        scroll: None,
-    };
-
+    let mut app = App::new(Settings::load());
     let mut terminal = ratatui::init();
     let res = event_loop(&mut terminal, &mut app);
     ratatui::restore();
@@ -254,6 +338,30 @@ pub fn run() -> Result<()> {
         r.stop();
     }
     res
+}
+
+/// Give the terminal to a full-screen command until it ends.
+fn run_fullscreen(terminal: &mut ratatui::DefaultTerminal, app: &mut App) {
+    ratatui::restore();
+    let exe = std::env::current_exe().unwrap_or_else(|_| "cellcap".into());
+    // It draws on stdout; what it has to say at the end comes on stderr.
+    let result = Command::new(exe)
+        .args(app.action().args())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(Child::wait_with_output);
+    *terminal = ratatui::init();
+    app.look = Look::new(Settings::load());
+    let (text, color) = match result {
+        Ok(o) if o.status.success() => ("Dashboard closed".to_string(), app.look.theme.ok),
+        Ok(o) => {
+            let said = String::from_utf8_lossy(&o.stderr);
+            let last = said.lines().rev().find(|l| l.contains("rror:")).or(said.lines().last());
+            (last.unwrap_or("The dashboard failed").to_string(), app.look.theme.err)
+        }
+        Err(e) => (format!("Cannot start the dashboard: {e}"), app.look.theme.err),
+    };
+    app.toast = Some((text, Instant::now(), color));
 }
 
 fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
@@ -271,80 +379,116 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<
             }
         }
 
+        if std::mem::take(&mut app.fullscreen) {
+            run_fullscreen(terminal, app);
+        }
+        app.look.tick = app.look.tick.wrapping_add(1);
+        if app.toast.as_ref().is_some_and(|t| t.1.elapsed() > Duration::from_secs(8)) {
+            app.toast = None;
+        }
         terminal.draw(|f| draw(f, app))?;
 
-        if !event::poll(Duration::from_millis(200))? {
+        if !event::poll(Duration::from_millis(100))? {
             continue;
         }
         let Event::Key(k) = event::read()? else { continue };
         if k.kind != event::KeyEventKind::Press {
             continue;
         }
-        // Ctrl-C always quits.
-        if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
+        if keys(app, k) {
             return Ok(());
         }
-        match app.screen {
-            Screen::Home => {
-                if home_keys(app, k.code) {
-                    return Ok(());
-                }
+    }
+}
+
+/// Handle a key. Returns true to quit.
+fn keys(app: &mut App, k: KeyEvent) -> bool {
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    match k.code {
+        KeyCode::Char('c') if ctrl => return true,
+        KeyCode::Char('t') if ctrl => {
+            app.look.change(|s| s.cycle(false));
+            return false;
+        }
+        _ => {}
+    }
+    match &mut app.popup {
+        Popup::None => {}
+        Popup::Help(scroll) => {
+            match k.code {
+                KeyCode::Up | KeyCode::PageUp => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::PageDown => *scroll = scroll.saturating_add(1),
+                _ => app.popup = Popup::None,
             }
-            Screen::Form => form_keys(app, k.code),
-            Screen::Running => running_keys(app, k.code),
+            return false;
+        }
+        Popup::Settings(sel) => {
+            match k.code {
+                KeyCode::Up | KeyCode::Down | KeyCode::Tab => *sel = 1 - *sel,
+                KeyCode::Left | KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ') => {
+                    let (theme, back) = (*sel == 0, k.code == KeyCode::Left);
+                    app.look.change(|s| if theme { s.cycle(back) } else { s.nerd = !s.nerd });
+                }
+                _ => app.popup = Popup::None,
+            }
+            return false;
         }
     }
+    match k.code {
+        KeyCode::F(1) => app.popup = Popup::Help(0),
+        KeyCode::F(2) => app.popup = Popup::Settings(0),
+        code => match app.screen {
+            Screen::Home => return home_keys(app, code),
+            Screen::Form => form_keys(app, code),
+            Screen::Running => running_keys(app, code),
+        },
+    }
+    false
 }
 
 /// Returns true to quit the app.
 fn home_keys(app: &mut App, code: KeyCode) -> bool {
     let n = app.actions.len();
-    let sel = app.menu.selected().unwrap_or(0);
     match code {
-        KeyCode::Char('q') => return true,
-        KeyCode::Up | KeyCode::Char('k') => app.menu.select(Some((sel + n - 1) % n)),
-        KeyCode::Down | KeyCode::Char('j') => app.menu.select(Some((sel + 1) % n)),
+        KeyCode::Char('q') | KeyCode::Esc => return true,
+        KeyCode::Up | KeyCode::Char('k') => app.sel = (app.sel + n - 1) % n,
+        KeyCode::Down | KeyCode::Char('j') => app.sel = (app.sel + 1) % n,
+        KeyCode::Home => app.sel = 0,
+        KeyCode::End => app.sel = n - 1,
         KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
             app.field = 0;
-            app.screen = if app.actions[sel].fields.is_empty() {
+            if app.action().fields.is_empty() {
                 start_run(app);
-                Screen::Running
             } else {
-                Screen::Form
-            };
+                app.screen = Screen::Form;
+            }
         }
+        KeyCode::Char('?') => app.popup = Popup::Help(0),
+        KeyCode::Char(',') => app.popup = Popup::Settings(0),
+        KeyCode::Char('t') => app.look.change(|s| s.cycle(false)),
         _ => {}
     }
     false
 }
 
 fn form_keys(app: &mut App, code: KeyCode) {
-    let sel = app.menu.selected().unwrap_or(0);
-    let nfields = app.actions[sel].fields.len();
+    let nfields = app.action().fields.len();
     match code {
         KeyCode::Esc => app.screen = Screen::Home,
-        KeyCode::Enter => {
-            start_run(app);
-            app.screen = Screen::Running;
-        }
-        KeyCode::Up => app.field = (app.field + nfields - 1) % nfields,
+        KeyCode::Enter => start_run(app),
+        KeyCode::Up | KeyCode::BackTab => app.field = (app.field + nfields - 1) % nfields,
         KeyCode::Down | KeyCode::Tab => app.field = (app.field + 1) % nfields,
-        KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => {
-            adjust_field(&mut app.actions[sel].fields[app.field], code)
-        }
-        KeyCode::Backspace => {
-            let f = &mut app.actions[sel].fields[app.field];
-            if matches!(f.kind, Kind::Text) {
-                f.value.pop();
+        _ => {
+            let f = &mut app.actions[app.sel].fields[app.field];
+            match (code, &f.kind) {
+                (KeyCode::Backspace, Kind::Text) => {
+                    f.value.pop();
+                }
+                (KeyCode::Char(c), Kind::Text) => f.value.push(c),
+                (KeyCode::Left | KeyCode::Right | KeyCode::Char(' '), _) => adjust_field(f, code),
+                _ => {}
             }
         }
-        KeyCode::Char(c) => {
-            let f = &mut app.actions[sel].fields[app.field];
-            if matches!(f.kind, Kind::Text) {
-                f.value.push(c);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -403,20 +547,16 @@ fn scroll_by(app: &mut App, delta: isize) {
     app.scroll = Some(next);
 }
 
-/// Build the command line for the selected action and spawn it.
+/// Run the selected action with the options in its form.
 fn start_run(app: &mut App) {
-    let sel = app.menu.selected().unwrap_or(0);
-    let action = &app.actions[sel];
-    let mut args: Vec<String> = vec![action.cmd.into()];
-    for b in &action.baked {
-        args.push((*b).into());
+    if app.action().fullscreen() {
+        app.fullscreen = true;
+        return;
     }
-    for f in &action.fields {
-        f.push_args(&mut args);
-    }
-
+    app.screen = Screen::Running;
+    let args = app.action().args();
     let exe = std::env::current_exe().unwrap_or_else(|_| "cellcap".into());
-    let cmdline = format!("cellcap {}", args.join(" "));
+    let cmdline = typed(&args);
     let lines = Arc::new(Mutex::new(vec![format!("$ {cmdline}"), String::new()]));
 
     let spawned = Command::new(&exe)
@@ -482,157 +622,287 @@ fn dummy_child() -> Child {
 // ---- drawing ---------------------------------------------------------------
 
 fn draw(f: &mut Frame, app: &App) {
-    let area = f.area();
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(0), Constraint::Length(1)])
-        .split(area);
-
-    title_bar(f, chunks[0]);
-    match app.screen {
-        Screen::Home => draw_home(f, app, chunks[1]),
-        Screen::Form => draw_form(f, app, chunks[1]),
-        Screen::Running => draw_running(f, app, chunks[1]),
+    let look = &app.look;
+    let t = &look.theme;
+    let a = app.action();
+    let running = app.run.as_ref().filter(|_| app.screen == Screen::Running);
+    let active = running.is_some_and(|r| r.exit.is_none());
+    let (context, state) = match app.screen {
+        Screen::Home => ("Passive cellular capture for Wireshark".to_string(), None),
+        Screen::Form => (a.title.to_string(), None),
+        Screen::Running if active => (a.title.to_string(), Some(("● RUNNING".to_string(), t.ok))),
+        Screen::Running => (a.title.to_string(), Some(("○ ENDED".to_string(), t.dim))),
+    };
+    let mut footer = Footer {
+        working: active,
+        icon: ("⠿".into(), s(t.dim)),
+        text: String::new(),
+        chips: vec![("F1 help".into(), t.dim)],
+    };
+    match (app.screen, running) {
+        (Screen::Home, _) => {
+            footer.text = format!("Ready. Enter opens {}", a.title);
+            if !a.note.is_empty() {
+                footer.text = format!("{}: {}", a.title, a.note);
+            }
+        }
+        (_, Some(r)) => {
+            let ok = r.exit.as_deref() == Some("finished");
+            (footer.icon, footer.text) = match &r.exit {
+                None => ((look.spinner().into(), bold(t.accent)), "Running".into()),
+                Some(e) if ok => ((look.g.ok().into(), bold(t.ok)), format!("The command {e}")),
+                Some(e) => ((look.g.err().into(), bold(t.err)), format!("The command {e}")),
+            };
+            let lines = r.lines.lock().map_or(0, |l| l.len());
+            footer.chips.insert(0, (format!("{} lines", grouped(lines as u64)), t.fg));
+            footer.chips.insert(1, (format!("{}{}", look.g.clock(), elapsed(r)), t.dim));
+        }
+        _ => {
+            let help = a.fields.get(app.field).map_or("", |x| x.help);
+            footer.text = help.to_string();
+        }
     }
-    footer(f, app, chunks[2]);
+    let header = Header { context, pills: state.into_iter().collect(), tabs: None };
+    let Some(body) = frame(f, look, header, footer) else { return };
+    match app.screen {
+        Screen::Home => draw_home(f, app, body),
+        Screen::Form => draw_form(f, app, body),
+        Screen::Running => draw_running(f, app, body),
+    }
+    match app.popup {
+        Popup::None => {}
+        Popup::Help(scroll) => help(f, look, HELP, scroll),
+        Popup::Settings(sel) => settings(f, look, sel),
+    }
+    if let Some((text, _, color)) = &app.toast {
+        toast(f, look, text, *color);
+    }
 }
 
-fn title_bar(f: &mut Frame, area: Rect) {
-    let line = Line::from(vec![
-        Span::styled("  cellcap ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-        Span::styled("control panel", Style::default().fg(Color::White)),
-        Span::styled("  ·  passive cellular capture for Wireshark", Style::default().fg(DIM)),
-    ]);
-    f.render_widget(Paragraph::new(line), area);
+fn elapsed(r: &RunState) -> String {
+    let s = r.started.elapsed().as_secs();
+    format!("{:02}:{:02}", s / 60, s % 60)
+}
+
+/// The middle of a wide terminal, where lines stay readable.
+fn column(area: Rect) -> Rect {
+    let w = area.width.min(110);
+    Rect { x: area.x + (area.width - w) / 2, width: w, ..area }
+}
+
+fn hints(f: &mut Frame, look: &Look, area: Rect, keys: &[(&str, &str)]) {
+    let t = &look.theme;
+    let line: Vec<Span> = keys
+        .iter()
+        .flat_map(|(k, what)| {
+            [Span::styled(format!(" {k} "), bold(t.accent)), Span::styled(format!("{what}  "), s(t.dim))]
+        })
+        .collect();
+    f.render_widget(Paragraph::new(Line::from(line)).alignment(Alignment::Center), area);
 }
 
 fn draw_home(f: &mut Frame, app: &App, area: Rect) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(26), Constraint::Min(0)])
-        .split(area);
+    let look = &app.look;
+    let t = &look.theme;
+    let [_, logo, menu, keys] = Layout::vertical([
+        Constraint::Length(if area.height > 20 { 1 } else { 0 }),
+        Constraint::Length(if area.height > 20 { 5 } else { 3 }),
+        Constraint::Min(4),
+        Constraint::Length(1),
+    ])
+    .areas(column(area));
 
-    let items: Vec<ListItem> = app
-        .actions
-        .iter()
-        .map(|a| ListItem::new(a.title))
-        .collect();
-    let list = List::new(items)
-        .block(Block::default().borders(Borders::ALL).title(" modes "))
-        .highlight_style(Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD))
-        .highlight_symbol("▶ ");
-    let mut state = app.menu.clone();
-    f.render_stateful_widget(list, cols[0], &mut state);
-
-    // Detail panel for the highlighted mode.
-    let sel = app.menu.selected().unwrap_or(0);
-    let a = &app.actions[sel];
-    let mut lines = vec![
-        Line::from(Span::styled(a.title, Style::default().fg(Color::White).add_modifier(Modifier::BOLD))),
-        Line::from(Span::styled(a.blurb, Style::default().fg(DIM))),
-        Line::from(""),
+    let two = |a: &'static str, b: &'static str| {
+        Line::from(vec![Span::styled(a, bold(t.accent)), Span::styled(b, bold(t.accent2))])
+    };
+    let lines = vec![
+        two("█▀▀ █▀▀ █   █   ", "█▀▀ ▄▀█ █▀█"),
+        two("█▄▄ ██▄ █▄▄ █▄▄ ", "█▄▄ █▀█ █▀▀"),
+        Line::from(Span::styled(wave(look.tick / 2, 27), s(lerp(t.border, t.accent, 0.45)))),
         Line::from(vec![
-            Span::styled("command  ", Style::default().fg(DIM)),
-            Span::styled(format!("cellcap {}", a.cmd), Style::default().fg(GOOD)),
-        ]),
-        Line::from(vec![
-            Span::styled("options  ", Style::default().fg(DIM)),
-            Span::raw(if a.fields.is_empty() {
-                "none — runs immediately".to_string()
-            } else {
-                format!("{} field(s) to set", a.fields.len())
-            }),
+            Span::styled(format!("{}GSM capture and 3G/4G/5G survey", look.g.shield()), s(t.fg)),
+            Span::styled("  ·  receive only", s(t.dim)),
         ]),
     ];
-    if !a.note.is_empty() {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(format!("note: {}", a.note), Style::default().fg(Color::Yellow))));
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled("Enter to configure and run", Style::default().fg(DIM))));
-    let detail = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title(" about "))
-        .wrap(Wrap { trim: true });
-    f.render_widget(detail, cols[1]);
+    f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), logo);
+
+    let inner = framed(f, look, &format!("{}What to do", look.g.search()), menu);
+    let (a, b) = window(app.sel, app.actions.len(), inner.height as usize);
+    let blurb = (inner.width as usize).saturating_sub(37);
+    let lines: Vec<Line> = app.actions[a..b]
+        .iter()
+        .enumerate()
+        .map(|(i, x)| {
+            let sel = a + i == app.sel;
+            let title = if sel { Style::default().bg(t.sel_bg).fg(t.sel_fg) } else { s(t.fg) };
+            Line::from(vec![
+                Span::styled(if sel { "▌ " } else { "  " }, s(t.accent)),
+                Span::styled(format!("{:<20} ", x.title), title),
+                Span::styled(format!(" {:<blurb$} ", truncate(x.blurb, blurb)), s(t.dim)),
+                Span::styled(x.cmd, s(if sel { t.accent2 } else { t.border })),
+            ])
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
+    let list = [("Enter", "open"), ("↑↓", "choose"), ("t", "theme"), ("F2", "settings"), ("F1", "help"), ("q", "quit")];
+    hints(f, look, keys, &list);
 }
 
 fn draw_form(f: &mut Frame, app: &App, area: Rect) {
-    let sel = app.menu.selected().unwrap_or(0);
-    let a = &app.actions[sel];
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(0), Constraint::Length(3)])
-        .split(area);
+    let look = &app.look;
+    let t = &look.theme;
+    let a = app.action();
+    let note = !a.note.is_empty();
+    let [form, command, keys] = Layout::vertical([
+        Constraint::Min(4),
+        Constraint::Length(if note { 5 } else { 4 }),
+        Constraint::Length(1),
+    ])
+    .areas(column(area));
 
-    let mut items: Vec<ListItem> = Vec::new();
-    for (i, field) in a.fields.iter().enumerate() {
-        let selected = i == app.field;
-        let marker = if selected { "▶ " } else { "  " };
-        let label_style = if selected {
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::White)
-        };
-        let val_style = match field.kind {
-            Kind::Flag if field.value == "on" => Style::default().fg(GOOD),
-            _ => Style::default().fg(Color::Cyan),
-        };
-        items.push(ListItem::new(Line::from(vec![
-            Span::styled(marker, Style::default().fg(ACCENT)),
-            Span::styled(format!("{:<26}", field.label), label_style),
-            Span::styled(field.shown(), val_style),
-        ])));
+    let inner = framed(f, look, &format!("{}{}: options", look.g.settings(), a.title), form);
+    let (from, to) = window(app.field, a.fields.len(), inner.height as usize);
+    let lines: Vec<Line> = a.fields[from..to]
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            let sel = from + i == app.field;
+            let label = if sel { Style::default().bg(t.sel_bg).fg(t.sel_fg) } else { s(t.fg) };
+            let value = match (&field.kind, field.value.as_str()) {
+                (Kind::Flag, "on") => bold(t.ok),
+                (Kind::Flag, _) => s(t.dim),
+                (Kind::Text, "") => s(t.dim),
+                _ => bold(t.accent2),
+            };
+            let editing = sel && matches!(field.kind, Kind::Text);
+            let shown = if editing { field.value.clone() } else { field.shown() };
+            Line::from(vec![
+                Span::styled(if sel { "▌ " } else { "  " }, s(t.accent)),
+                Span::styled(format!("{:<26}", field.label), label),
+                Span::raw("  "),
+                Span::styled(shown, value),
+                Span::styled(if editing { "▏" } else { "" }, s(t.accent)),
+            ])
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
+
+    let inner = framed(f, look, "Command", command);
+    let mut lines = Vec::new();
+    if note {
+        lines.push(Line::from(Span::styled(format!("{} {}", look.g.warn(), a.note), s(t.warn))));
     }
-    let list = List::new(items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(format!(" {} — set options ", a.title)),
-    );
-    f.render_widget(list, rows[0]);
+    lines.push(Line::from(vec![Span::styled("$ ", s(t.dim)), Span::styled(typed(&a.args()), s(t.ok))]));
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    hints(f, look, keys, &[("Enter", "run"), ("↑↓", "option"), ("←→", "change"), ("Esc", "back")]);
+}
 
-    // Help for the current field.
-    let help = a.fields.get(app.field).map(|x| x.help).unwrap_or("");
-    let hint = Paragraph::new(Line::from(Span::styled(help, Style::default().fg(DIM))))
-        .block(Block::default().borders(Borders::ALL).title(" this option "));
-    f.render_widget(hint, rows[1]);
+/// The colour for a line of a command's output, by what it reports.
+fn line_color(look: &Look, line: &str) -> Color {
+    let t = &look.theme;
+    let l = line.trim_start();
+    if line.starts_with("$ ") {
+        t.accent
+    } else if l.starts_with("warning:") || l.starts_with("[--]") {
+        t.warn
+    } else if l.starts_with("error") || l.starts_with("Error") || l.starts_with("[!!]") {
+        t.err
+    } else if l.starts_with("[OK]") {
+        t.ok
+    } else if l.starts_with("info:") {
+        t.dim
+    } else {
+        t.fg
+    }
 }
 
 fn draw_running(f: &mut Frame, app: &App, area: Rect) {
     let Some(run) = &app.run else { return };
+    let look = &app.look;
+    let [output, keys] = Layout::vertical([Constraint::Min(4), Constraint::Length(1)]).areas(area);
+    let following = if app.scroll.is_none() { " · following" } else { " · End to follow" };
+    let inner = framed(f, look, &format!("{}{}{following}", look.g.log(), run.cmdline), output);
+
     let guard = run.lines.lock();
     let lines = guard.as_ref().map(|v| v.as_slice()).unwrap_or(&[]);
-
-    let inner_h = area.height.saturating_sub(2) as usize;
-    let total = lines.len();
-    let start = match app.scroll {
-        None => total.saturating_sub(inner_h), // follow the tail
-        Some(s) => s.min(total.saturating_sub(1)).saturating_sub(inner_h / 2).min(total.saturating_sub(inner_h.max(1))),
-    };
-    let shown: Vec<Line> = lines[start.min(total)..]
+    let height = inner.height as usize;
+    let last = lines.len().saturating_sub(height);
+    let start = app.scroll.map_or(last, |s| s.saturating_sub(height / 2).min(last));
+    let shown: Vec<Line> = lines[start..]
         .iter()
-        .take(inner_h)
-        .map(|l| Line::from(Span::raw(l.clone())))
+        .take(height)
+        .map(|l| Line::from(Span::styled(l.clone(), s(line_color(look, l)))))
         .collect();
-
-    let status = match &run.exit {
-        None => format!("running ({}s)  ·  s stop", run.started.elapsed().as_secs()),
-        Some(e) => format!("{e}  ·  Esc back"),
+    f.render_widget(Paragraph::new(shown), inner);
+    let list: &[(&str, &str)] = match run.exit {
+        None => &[("s", "stop"), ("↑↓", "scroll"), ("End", "follow"), ("Esc", "stop and go back")],
+        Some(_) => &[("↑↓", "scroll"), ("Esc", "back")],
     };
-    let title = format!(" {}  [{}] ", run.cmdline, status);
-    let para = Paragraph::new(shown)
-        .block(Block::default().borders(Borders::ALL).title(title))
-        .wrap(Wrap { trim: false });
-    f.render_widget(Clear, area);
-    f.render_widget(para, area);
+    hints(f, look, keys, list);
 }
 
-fn footer(f: &mut Frame, app: &App, area: Rect) {
-    let keys = match app.screen {
-        Screen::Home => "↑↓ move   Enter configure   q quit",
-        Screen::Form => "↑↓ field   ←→/Space change   type to edit   Enter run   Esc back",
-        Screen::Running => "↑↓ scroll   End follow   s stop   Esc back   Ctrl-C quit",
-    };
-    let p = Paragraph::new(Line::from(Span::styled(keys, Style::default().fg(DIM))))
-        .alignment(Alignment::Left);
-    f.render_widget(p, area);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn screen(app: &App, w: u16, h: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..h)
+            .map(|y| (0..w).map(|x| buffer[(x, y)].symbol()).collect::<String>() + "\n")
+            .collect()
+    }
+
+    fn press(app: &mut App, code: KeyCode) -> bool {
+        keys(app, KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn every_form_draws_at_every_size() {
+        for (w, h) in [(20, 5), (60, 16), (80, 24), (130, 34), (240, 70)] {
+            let mut app = App::new(Settings::default());
+            for i in 0..app.actions.len() {
+                app.sel = i;
+                app.screen = Screen::Home;
+                let title = app.action().title;
+                assert!(w < 60 || screen(&app, w, h).contains(title), "{title} at {w}x{h}");
+                app.screen = Screen::Form;
+                assert!(w < 60 || screen(&app, w, h).contains(app.action().cmd));
+            }
+        }
+    }
+
+    #[test]
+    fn a_form_becomes_a_command() {
+        let mut app = App::new(Settings::default());
+        assert!(app.action().fullscreen());
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Down);
+        for c in "rtl=0 q?".chars() {
+            assert!(!press(&mut app, KeyCode::Char(c)), "typing must not quit");
+        }
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Right);
+        let line = typed(&app.action().args());
+        let expected = "cellcap run --interactive --radio \"uhd cells=4\" --radio rtl=0 --band DCS1800";
+        assert!(line.starts_with(expected), "{line}");
+        press(&mut app, KeyCode::Esc);
+        assert!(press(&mut app, KeyCode::Esc));
+    }
+
+    #[test]
+    fn every_form_is_a_valid_command() {
+        for a in actions() {
+            // Options left blank that the command cannot do without.
+            let needs_input = a.fields.iter().any(|f| f.flag.is_empty() && f.value.is_empty());
+            if !needs_input {
+                assert!(crate::accepts(&a.args()), "{}", typed(&a.args()));
+            }
+        }
+    }
 }

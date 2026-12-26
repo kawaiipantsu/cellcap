@@ -51,6 +51,13 @@ pub enum Reporter {
 }
 
 impl Reporter {
+    /// What starts a line about this radio.
+    fn prefix(&self) -> String {
+        match self {
+            Reporter::Headless(p) | Reporter::Stream(_, p) | Reporter::Tui(_, _, p) => p.clone(),
+        }
+    }
+
     fn info(&mut self, msg: &str) {
         match self {
             Reporter::Headless(p) | Reporter::Stream(_, p) => eprintln!("info: {p}{msg}"),
@@ -155,6 +162,7 @@ fn pick(radio: &Radio, socket: &UdpSocket, rep: &mut Reporter, o: &Options) -> R
     loop {
         rep.phase(Phase::Scanning);
         let found = scan::scan(
+            &rep.prefix(),
             radio,
             socket,
             &o.bands,

@@ -121,7 +121,7 @@
   Capturing, decoding and understanding GSM / GPRS / LTE radio with a software-defined radio, cellcap and Wireshark.</div>
   <div class="tracks">A complete training manual for &nbsp;<span style="color:#1f9d57">● Beginners</span> &nbsp; <span style="color:#d98a00">● Intermediate</span> &nbsp; <span style="color:#e4384f">● Professionals</span></div>
   <div class="meta">
-    Document version 1.0 · generated for cellcap v1.2.0 · <span id="coverdate">2026-11-27</span><br>
+    Document version 1.1 · generated for cellcap v1.8.0 · <span id="coverdate">2026-12-26</span><br>
     © 2026 THUGSred · https://thugs.red · cellcap is MIT-licensed · This guide is for authorised, lawful use only — see the Disclaimer.
   </div>
 </div></section>
@@ -635,16 +635,16 @@ sudo systemctl enable --now cellcap   <span class="c"># optional: run as a servi
 <!-- Ch 11 -->
 <section class="chapter" id="ch-panel">
   <h2><span class="chno">11</span> · The interactive control panel <span class="track t-b">B</span></h2>
-  <p>Run <code>cellcap</code> with no arguments (or <code>cellcap ui</code>) to open the control panel: a home menu of every mode, a form to set its options, and a live output pane — all without leaving the terminal. Everything here maps to a command-line subcommand, so anything you learn in the UI works in scripts too.</p>
-  <figure><img src="../img/ui-home.png" alt="control panel home"><figcaption><span class="fignum">Figure 11.1</span> The home menu. <span class="kbd">↑</span><span class="kbd">↓</span> move · <span class="kbd">Enter</span> configure · <span class="kbd">q</span> quit.</figcaption></figure>
-  <figure><img src="../img/ui-form.png" alt="options form"><figcaption><span class="fignum">Figure 11.2</span> A mode’s options form (here, LTE capture). Type to edit a field, <span class="kbd">Space</span>/<span class="kbd">←→</span> toggle or cycle, <span class="kbd">Enter</span> runs, <span class="kbd">Esc</span> goes back.</figcaption></figure>
+  <p>Run <code>cellcap</code> with no arguments (or <code>cellcap ui</code>) to open the control panel: a home menu of every mode, a form to set its options, and a live output pane — all without leaving the terminal. The first entry, <em>Live dashboard</em>, starts a capture on one or two SDRs and shows it full screen (Chapter 13). Everything here maps to a command-line subcommand, so anything you learn in the UI works in scripts too.</p>
+  <figure><img src="../img/ui-home.png" alt="control panel home"><figcaption><span class="fignum">Figure 11.1</span> The home menu. <span class="kbd">↑</span><span class="kbd">↓</span> move · <span class="kbd">Enter</span> configure · <span class="kbd">t</span> colour theme · <span class="kbd">F1</span> help · <span class="kbd">q</span> quit.</figcaption></figure>
+  <figure><img src="../img/ui-form.png" alt="options form"><figcaption><span class="fignum">Figure 11.2</span> A mode’s options form (here, the live dashboard with two SDRs), with the command it will run. Type to edit a field, <span class="kbd">Space</span>/<span class="kbd">←→</span> toggle or cycle, <span class="kbd">Enter</span> runs, <span class="kbd">Esc</span> goes back.</figcaption></figure>
   <figure><img src="../img/ui-run.png" alt="in-UI output"><figcaption><span class="fignum">Figure 11.3</span> The output pane — here running <code>check</code> inside the panel. Scroll with <span class="kbd">↑</span><span class="kbd">↓</span>, <span class="kbd">s</span> stops a running capture, <span class="kbd">Esc</span> returns.</figcaption></figure>
 </section>
 
 <!-- Ch 12 -->
 <section class="chapter" id="ch-scan">
   <h2><span class="chno">12</span> · Scanning for cells <span class="track t-b">B</span> <span class="track t-i">I</span></h2>
-  <p>A scan finds which channels carry a real cell. On RTL/HackRF, cellcap sweeps the band for power then briefly decodes each strong channel; on UHD it uses <code>grgsm_scanner</code>.</p>
+  <p>A scan finds which channels carry a real cell. cellcap sweeps the band for power, then briefly decodes the strong channels — on a HackRF or USRP several at once, so a GSM900 scan takes about 20 seconds.</p>
   <pre>cellcap scan                                 <span class="c"># GSM900 on the default SDR</span>
 cellcap scan --band GSM900 --band DCS1800    <span class="c"># several bands</span>
 cellcap scan --device uhd                     <span class="c"># USRP/B210</span></pre>
@@ -661,10 +661,12 @@ cellcap scan --device uhd                     <span class="c"># USRP/B210</span>
   <pre>cellcap run --arfcn 11 --output-dir .        <span class="c"># one channel, save here, until Ctrl-C</span>
 cellcap run --plmn 23801 --output-dir .      <span class="c"># scan, capture the strongest TDC cell</span>
 cellcap run --arfcn 11 -i                     <span class="c"># live dashboard</span>
-cellcap run --arfcn 11 -i --no-write          <span class="c"># watch only, save nothing</span></pre>
-  <p>The <strong>dashboard</strong> (<code>-i</code>) has tabs: <em>Overview</em>, <em>Live</em> (the rolling decoded feed), <em>Cells</em>, <em>Captures</em>, <em>Log</em>. The Live feed shows, per message: the time, the <strong>channel</strong> (BCCH/CCCH/SDCCH/SACCH…), the signal, the <strong>decoded event</strong> (colour-coded), and its detail — exactly the information you can cross-check against Wireshark.</p>
-  <figure><img src="../img/ui-live.png" alt="live dashboard feed"><figcaption><span class="fignum">Figure 13.1</span> The Live tab mid-capture on a TDC cell. Note the channel column, colour-coded events (Paging, Immediate Assignment, a decoded GPRS Mobility Management message on SACCH/SDCCH/4), and the status bar.</figcaption></figure>
-  <figure><img src="../img/ui-cells.png" alt="cells tab"><figcaption><span class="fignum">Figure 13.2</span> The Cells tab — each identified cell with its resolved operator (NETWORK), codes, signal and frame count.</figcaption></figure>
+cellcap run --arfcn 11 -i --no-write          <span class="c"># watch only, save nothing</span>
+cellcap run --radio "uhd cells=4" --radio "hackrf=0 arfcn=7,11" -i   <span class="c"># two SDRs at once</span></pre>
+  <p>Channels within one SDR’s bandwidth are decoded together. With <code>--radio</code>, given once per SDR, each has its own band, channels and gain; they share one capture file, as separate named interfaces. On a B210, <code>antennas=2</code> receives every cell on both inputs, which helps with weak ones.</p>
+  <p>The <strong>dashboard</strong> (<code>-i</code>) has tabs: <em>Overview</em>, <em>Live</em> (the rolling decoded feed, which <span class="kbd">/</span> filters), <em>Cells</em>, <em>Radios</em>, <em>Captures</em> (<span class="kbd">Enter</span> summarises a file) and <em>Log</em>. <span class="kbd">?</span> lists the keys. The Live feed shows, per message: the time, the radio when there are several, the <strong>channel</strong> (BCCH/CCCH/SDCCH/SACCH…), the signal, the <strong>decoded event</strong> (colour-coded), and its detail — exactly the information you can cross-check against Wireshark.</p>
+  <figure><img src="../img/ui-live.png" alt="live dashboard feed"><figcaption><span class="fignum">Figure 13.1</span> The Live tab while two SDRs capture four cells. Note the radio and channel columns, the colour-coded events, and the status line at the bottom.</figcaption></figure>
+  <figure><img src="../img/ui-cells.png" alt="cells tab"><figcaption><span class="fignum">Figure 13.2</span> The Cells tab — each identified cell with its resolved operator (NETWORK), codes, signal and frame count, and details of the selected one.</figcaption></figure>
   <p>Prefer a log-friendly view? <code>--stream</code> prints one readable line per message to stdout instead of the dashboard. Both respect <code>--drop-paging</code> (leave others’ paging identities out) and the rotation/size limits.</p>
 </section>
 
@@ -1120,7 +1122,7 @@ sudo cellcap lte --freq 806M --cell-id 379 --prb 100   <span class="c"># lock a 
 <section class="chapter" id="ch-3g">
   <h2><span class="chno">30</span> · 3G (UMTS) and why passive is hard <span class="track t-p">P</span></h2>
   <p>3G is the gap. UMTS uses <strong>WCDMA</strong> — wideband code-division multiplexing — where every user’s signal is spread across the same 5&nbsp;MHz using orthogonal codes, summed on top of each other. Without the network’s scrambling/channelisation codes and tight power control, a passive receiver sees noise, not channels.</p>
-  <div class="box warn"><span class="t">⚠ Honest scope</span> There is <strong>no</strong> open-source passive WCDMA downlink sniffer, and the GSM/LTE tools do not transfer (different air interface). With a B210 you can <em>survey and record</em> 3G spectrum, but not decode the control plane. cellcap does not pretend otherwise.</div>
+  <div class="box warn"><span class="t">⚠ Honest scope</span> There is <strong>no</strong> open-source passive WCDMA downlink sniffer, and the GSM/LTE tools do not transfer (different air interface). With a B210 or HackRF, <code>cellcap survey --tech 3g</code> lists the 3G cells on air, but it cannot decode the control plane. (That search has only been tested on synthetic signals: many countries, Denmark among them, have closed 3G.)</div>
   <div class="box exec"><span class="t">◆ In human terms</span> GSM is a room where people take turns speaking (you can note each turn). WCDMA is a cocktail party where everyone talks at once in different languages, and only someone with the right codebook can pick out a single voice. Without the codebook, it is a wall of sound.</div>
 </section>
 
@@ -1128,13 +1130,14 @@ sudo cellcap lte --freq 806M --cell-id 379 --prb 100   <span class="c"># lock a 
 <section class="chapter" id="ch-5g">
   <h2><span class="chno">31</span> · 5G (NR) <span class="track t-p">P</span></h2>
   <p>5G NR is research-grade for passive work. The academic tool <strong>5GSniffer</strong> (Sprite Lab) is a PDCCH blind decoder — it recovers DCI and active RNTIs — built on srsRAN. It works best from a <strong>recorded I/Q file</strong>; live B210 capture is limited to narrow (~10 MHz) FDD carriers. It is not wired into cellcap; run it directly against a recording (<code>tools/build-5gsniffer.sh</code> builds it).</p>
+  <p>What cellcap does do is <strong>find</strong> the cells: <code>cellcap survey</code> lists the 3G, 4G and 5G cells on air with band, frequency and physical cell id, from their synchronisation signals. It takes about 30 seconds with a USRP or HackRF. It cannot name the operator, which is only in the broadcast messages.</p>
   <table>
     <thead><tr><th>Generation</th><th>Passive capture, affordable SDR</th></tr></thead>
     <tbody>
       <tr><td>2G GSM</td><td><strong>Full</strong> — cellcap native.</td></tr>
-      <tr><td>4G LTE</td><td><strong>Downlink control plane</strong> — cellcap via LTESniffer.</td></tr>
-      <tr><td>5G NR</td><td><strong>Research</strong> — 5GSniffer, file-first, narrow FDD.</td></tr>
-      <tr><td>3G UMTS</td><td><strong>None</strong> — survey/record only.</td></tr>
+      <tr><td>4G LTE</td><td><strong>Downlink control plane</strong> — cellcap via LTESniffer; cells listed by <code>cellcap survey</code>.</td></tr>
+      <tr><td>5G NR</td><td><strong>Research</strong> — 5GSniffer, file-first, narrow FDD; cells listed by <code>cellcap survey</code>.</td></tr>
+      <tr><td>3G UMTS</td><td><strong>None</strong> — cells listed by <code>cellcap survey</code> only.</td></tr>
     </tbody>
   </table>
   <div class="box note"><span class="t">▶ Note — the throughline</span> Across every generation the <em>control-plane ideas</em> — identities, paging, channel grants, authentication, ciphering — recur. The hard part is always the physical layer; the concepts you learned for GSM in Part IV are what you reach for everywhere.</div>
@@ -1252,11 +1255,13 @@ sudo cellcap lte --freq 806M --cell-id 379 --prb 100   <span class="c"># lock a 
 
 <span class="c"># Scan</span>
 <span class="k">cellcap scan</span> [--band GSM900] [--device uhd]
+<span class="k">cellcap survey</span> [--band 7,20] [--tech 4g]   <span class="c"># 3G/4G/5G cells on air</span>
 
 <span class="c"># Capture (GSM)</span>
 <span class="k">cellcap run</span> --arfcn 11 --output-dir .
 <span class="k">cellcap run</span> --plmn 23801                 <span class="c"># scan+pick one network</span>
 <span class="k">cellcap run</span> --arfcn 11 -i                 <span class="c"># live dashboard</span>
+<span class="k">cellcap run</span> --radio "uhd cells=4" --radio "hackrf=0 arfcn=7,11" -i   <span class="c"># two SDRs</span>
 <span class="k">cellcap run</span> --arfcn 11 --stream           <span class="c"># one line per message</span>
 <span class="k">cellcap run</span> --arfcn 11 --no-write --gsmtap-udp 172.22.22.20:5555  <span class="c"># mirror to remote Wireshark</span>
 
@@ -1346,7 +1351,7 @@ tshark -i udpdump -o extcap.udpdump.payload:gsmtap   <span class="c"># remote ud
   <p>cellcap is provided under the MIT licence, <strong>without warranty of any kind</strong>. The authors accept no liability for how it is used. If you are not sure whether something is permitted where you are, do not run it until you have checked.</p>
   <p style="margin-bottom:0">This training guide is educational material for the same authorised, lawful use. — THUGSred · https://thugs.red</p>
   </div>
-  <p style="text-align:center;color:#8a90a0;font-size:8.5pt;margin-top:20pt">— End of guide —<br>cellcap Field Guide v1.0 · for cellcap v1.2.0 · © 2026 THUGSred · https://thugs.red</p>
+  <p style="text-align:center;color:#8a90a0;font-size:8.5pt;margin-top:20pt">— End of guide —<br>cellcap Field Guide v1.1 · for cellcap v1.8.0 · © 2026 THUGSred · https://thugs.red</p>
 </section>
 
 </body>

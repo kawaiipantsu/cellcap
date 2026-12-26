@@ -122,7 +122,9 @@ pub fn probe(
 /// grgsm_scanner, which does the whole job itself.
 /// `on_found` is called with each channel as soon as it has been probed, so a
 /// caller (the TUI) can show cells appearing while the scan is still running.
+/// `who` starts every progress line: the SDR's name when there are several.
 pub fn scan(
+    who: &str,
     radio: &Radio,
     socket: &UdpSocket,
     bands: &[Band],
@@ -131,7 +133,7 @@ pub fn scan(
     on_found: &mut dyn FnMut(&Found),
 ) -> Result<Vec<Found>> {
     if !radio.can_sweep() {
-        return scan_with_scanner(radio, bands, on_found);
+        return scan_with_scanner(who, radio, bands, on_found);
     }
     let mut found = Vec::new();
     for band in bands {
@@ -139,7 +141,7 @@ pub fn scan(
             break;
         }
         eprintln!(
-            "info: sweeping {} ({} to {})",
+            "info: {who}sweeping {} ({} to {})",
             band.name,
             freq::mhz(band.low_hz),
             freq::mhz(band.high_hz)
@@ -147,13 +149,13 @@ pub fn scan(
         let power = match radio.sweep(band.low_hz, band.high_hz) {
             Ok(p) => p,
             Err(e) => {
-                eprintln!("warning: {} could not be swept: {e:#}", band.name);
+                eprintln!("warning: {who}{} could not be swept: {e:#}", band.name);
                 continue;
             }
         };
         let picks = candidates(&power, &band.arfcns(), top);
         eprintln!(
-            "info: {} channel(s) stand out in {}",
+            "info: {who}{} channel(s) stand out in {}",
             picks.len(),
             band.name
         );
@@ -171,7 +173,7 @@ pub fn scan(
                     continue;
                 };
                 eprintln!(
-                    "info: ARFCN {} ({}, {:.1} dB): {}",
+                    "info: {who}ARFCN {} ({}, {:.1} dB): {}",
                     c.arfcn,
                     freq::mhz(c.hz),
                     c.power_db,
@@ -206,6 +208,7 @@ pub fn scan(
 
 /// Scan with grgsm_scanner, for devices without a power-sweep tool.
 fn scan_with_scanner(
+    who: &str,
     radio: &Radio,
     bands: &[Band],
     on_found: &mut dyn FnMut(&Found),
@@ -216,11 +219,11 @@ fn scan_with_scanner(
             break;
         }
         eprintln!(
-            "info: scanning {} with grgsm_scanner ({})",
+            "info: {who}scanning {} with grgsm_scanner ({})",
             band.name, radio.device
         );
         let cells = radio.scan_cells(band.name, 2_000_000)?;
-        eprintln!("info: {} cell(s) found in {}", cells.len(), band.name);
+        eprintln!("info: {who}{} cell(s) found in {}", cells.len(), band.name);
         for sc in cells {
             let fd = Found {
                 candidate: Candidate {
