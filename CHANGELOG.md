@@ -2,6 +2,24 @@
 
 All notable changes to cellcap. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.6.0] — 2026-12-26
+
+### Added
+- **Several SDRs at once** — `run --radio SPEC`, once per SDR, each with its own band, channels and
+  gain (e.g. `--radio "uhd cells=5" --radio "hackrf=0 arfcn=7,11"`). They share one capture file, as
+  separate named interfaces, and the dashboard and `--stream` show which radio heard what.
+- **Several cells at once on one SDR** — all chosen channels within the SDR's bandwidth are decoded
+  together instead of taking turns, with a new receiver (`src/rx.py`) built on gr-gsm.
+- **Two-antenna reception on a B210** — `antennas=2` / `--antennas 2` decodes every cell from both
+  receive inputs and merges the frames.
+- `--amp` switches on the HackRF's front-end amplifier.
+
+### Changed
+- Scans probe the channels they find together, not one by one: about 20 s instead of 60 s for GSM900
+  on a HackRF or USRP.
+- On a HackRF, `--gain` now sets the IF and baseband gain. It used to switch the front-end amplifier
+  on (14 and up) or off, and nothing else.
+
 ## [1.5.0] — 2026-12-26
 
 ### Added

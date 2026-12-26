@@ -23,6 +23,7 @@ mod pcapng;
 mod radio;
 mod scan;
 mod simaudit;
+mod spec;
 mod tui;
 mod uhd;
 mod ui;
@@ -32,7 +33,7 @@ use clap::{Args, Parser, Subcommand};
 use std::io::IsTerminal;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -50,19 +51,20 @@ pub fn request_stop() {
     }
 }
 
-static RESCAN: AtomicBool = AtomicBool::new(false);
+static RESCANS: AtomicUsize = AtomicUsize::new(0);
 
 /// Ask the capture loop to run a fresh scan, as the TUI does on the rescan key.
 /// In auto mode (no explicit channels) this re-sweeps the bands and picks the
 /// strongest cells again, so cells that were missing from the first sweep can be
 /// picked up without restarting.
 pub fn request_rescan() {
-    RESCAN.store(true, Ordering::Relaxed);
+    RESCANS.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Take the pending rescan request, clearing it.
-pub fn take_rescan() -> bool {
-    RESCAN.swap(false, Ordering::Relaxed)
+/// How many rescans have been requested. Each radio compares this with the last
+/// value it saw, so one request reaches all of them.
+pub fn rescans() -> usize {
+    RESCANS.load(Ordering::Relaxed)
 }
 
 /// The start-up banner with its colour codes removed, for the TUI.
@@ -249,6 +251,11 @@ enum Command {
     },
     /// Capture to pcapng files until stopped (this is what the service runs)
     Run {
+        /// Capture with several radios at once: repeat for each. A device, then settings:
+        /// name, gain, ppm, band, arfcn, freq, cells, plmn, antennas, amp. Settings left out
+        /// come from the other options. E.g. --radio "uhd cells=4" --radio "hackrf=0 arfcn=7,11"
+        #[arg(long = "radio", value_name = "SPEC", value_parser = spec::parse, conflicts_with_all = ["device", "freqs", "arfcns"])]
+        radios: Vec<spec::Spec>,
         #[command(flatten)]
         radio: RadioArgs,
         #[command(flatten)]
@@ -323,6 +330,12 @@ struct RadioArgs {
     /// Local UDP port the decoder delivers frames to (the decoder also uses the next port up)
     #[arg(long, default_value_t = 47290, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1024..65535))]
     port: u16,
+    /// Receive inputs to use on a USRP B210: 2 decodes every channel from both antennas
+    #[arg(long, default_value_t = 1, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=2))]
+    antennas: u8,
+    /// Switch on the HackRF's front-end amplifier (for weak signals)
+    #[arg(long)]
+    amp: bool,
     /// Show the output of the radio tools (gr-gsm, rtl_power, hackrf_sweep)
     #[arg(long)]
     verbose_radio: bool,
@@ -371,18 +384,104 @@ impl RadioArgs {
             ppm: self.ppm,
             port: self.port,
             verbose: self.verbose_radio,
+            antennas: self.antennas,
+            amp: self.amp,
         }
     }
 
     /// The radio with its device arguments checked against the attached board:
     /// a USRP gets the right FPGA image, or an error instead of the wrong one.
     fn live_radio(&self) -> Result<radio::Radio> {
-        let mut r = self.radio();
-        if r.kind() == radio::Kind::Uhd {
-            r.device = uhd::osmosdr_args(&r.device)?;
-        }
-        Ok(r)
+        ready(self.radio())
     }
+}
+
+/// Check a radio's settings against the attached hardware.
+fn ready(mut r: radio::Radio) -> Result<radio::Radio> {
+    let uhd = r.kind() == radio::Kind::Uhd;
+    if r.antennas > 1 && !uhd {
+        bail!(
+            "{} has one receive input; two antennas need a USRP B210",
+            r.device
+        );
+    }
+    if uhd {
+        r.device = uhd::osmosdr_args(&r.device)?;
+    }
+    Ok(r)
+}
+
+/// One radio of a capture: what it is called, how it is driven and what it does.
+struct Station {
+    name: String,
+    radio: radio::Radio,
+    socket: UdpSocket,
+    options: capture::Options,
+}
+
+/// A short name per radio: the one given, or its kind, numbered when repeated.
+fn station_names(radios: &[(Option<String>, radio::Kind)]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (given, kind) in radios {
+        let base = given.clone().unwrap_or_else(|| {
+            match kind {
+                radio::Kind::RtlSdr => "rtl",
+                radio::Kind::HackRf => "hackrf",
+                radio::Kind::Uhd => "usrp",
+                radio::Kind::Other => "sdr",
+            }
+            .to_string()
+        });
+        let mut name = base.clone();
+        let mut n = 2;
+        while names.contains(&name) {
+            name = format!("{base}{n}");
+            n += 1;
+        }
+        names.push(name);
+    }
+    names
+}
+
+/// Run every radio on its own thread until all have stopped. One that fails
+/// does not take the others down.
+fn run_all(
+    stations: &[Station],
+    writer: Option<pcapng::Writer>,
+    reporter: impl Fn(usize) -> capture::Reporter,
+) -> Result<()> {
+    let writer = writer.map(std::sync::Mutex::new);
+    let results: Vec<Result<()>> = std::thread::scope(|scope| {
+        let running: Vec<_> = stations
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let output = writer.as_ref().map(|writer| capture::Output {
+                    writer,
+                    interface: i as u32,
+                });
+                let rep = reporter(i);
+                scope.spawn(move || {
+                    let result = capture::run(&s.radio, &s.socket, output, rep, &s.options);
+                    if let (Err(e), true) = (&result, stations.len() > 1) {
+                        eprintln!("warning: {}: {e:#}; the other radios continue", s.name);
+                    }
+                    result
+                })
+            })
+            .collect();
+        running
+            .into_iter()
+            .map(|t| {
+                t.join()
+                    .unwrap_or_else(|_| Err(anyhow!("a capture thread failed")))
+            })
+            .collect()
+    });
+    if let Some(w) = writer {
+        w.into_inner().unwrap_or_else(|e| e.into_inner()).close()?;
+    }
+    results.into_iter().collect()
 }
 
 /// The start-up banner, with its colour codes removed when `color` is false.
@@ -676,7 +775,8 @@ fn main() -> Result<()> {
                     ""
                 }
             );
-            let mut writer = pcapng::Writer::new(&output_dir, limits, description)?;
+            let mut writer =
+                pcapng::Writer::new(&output_dir, limits, pcapng::Interface::single(description))?;
             let job = decode::Job {
                 hz,
                 mode: m,
@@ -692,6 +792,7 @@ fn main() -> Result<()> {
             writer.close()?;
         }
         Command::Run {
+            radios,
             radio,
             scan,
             freqs,
@@ -727,50 +828,129 @@ fn main() -> Result<()> {
                 })?);
             }
             targets.dedup();
-            let r = radio.live_radio()?;
-            let s = socket(r.port)?;
+            // Without --radio there is one, described by the plain options.
+            let specs = if radios.is_empty() {
+                vec![spec::Spec {
+                    device: radio.device.clone(),
+                    targets,
+                    ..spec::Spec::default()
+                }]
+            } else {
+                radios
+            };
+            let mut ready_radios: Vec<radio::Radio> = Vec::new();
+            for (i, spec) in specs.iter().enumerate() {
+                let r = ready(radio::Radio {
+                    device: spec.device.clone(),
+                    gain: spec.gain.unwrap_or(radio.gain),
+                    ppm: spec.ppm.unwrap_or(radio.ppm),
+                    // Each decoder uses its port and the next one up.
+                    port: radio.port + 10 * i as u16,
+                    verbose: radio.verbose_radio,
+                    antennas: spec.antennas.unwrap_or(radio.antennas),
+                    amp: spec.amp || radio.amp,
+                })
+                .with_context(|| format!("radio {}", spec.device))?;
+                if ready_radios.iter().any(|o| o.device == r.device) {
+                    bail!(
+                        "{} is given twice; one SDR can only be used once",
+                        spec.device
+                    );
+                }
+                ready_radios.push(r);
+            }
+            let names = station_names(
+                &specs
+                    .iter()
+                    .zip(&ready_radios)
+                    .map(|(s, r)| (s.name.clone(), r.kind()))
+                    .collect::<Vec<_>>(),
+            );
+            let several = specs.len() > 1;
+            let mut stations = Vec::new();
+            for ((spec, r), name) in specs.into_iter().zip(ready_radios).zip(names) {
+                stations.push(Station {
+                    name,
+                    socket: socket(r.port)?,
+                    options: capture::Options {
+                        targets: spec.targets,
+                        bands: if spec.bands.is_empty() {
+                            scan.bands.clone()
+                        } else {
+                            spec.bands
+                        },
+                        cells: spec.cells.unwrap_or(cells),
+                        plmn: spec.plmn.or_else(|| plmn.clone()),
+                        scan_top: scan.top,
+                        probe_seconds: scan.probe_seconds,
+                        dwell: Duration::from_secs(dwell.max(10)),
+                        stall: Duration::from_secs(stall_seconds.max(10)),
+                        drop_paging,
+                        forward: gsmtap_udp,
+                    },
+                    radio: r,
+                });
+            }
             let limits = pcapng::Limits {
                 rotate_after: Duration::from_secs(rotate_minutes.max(1) * 60),
                 rotate_bytes: rotate_mb.max(1) * 1024 * 1024,
                 max_total_bytes: max_total_mb.max(1) * 1024 * 1024,
             };
-            let description = format!(
-                "GSM broadcast and common control channels received with {} and decoded by gr-gsm",
-                r.device
-            );
-            let mut writer = match no_write {
+            let describe = |device: &str| {
+                format!(
+                    "GSM broadcast and common control channels received with {device} and decoded by gr-gsm"
+                )
+            };
+            let interfaces = match stations.as_slice() {
+                [one] => pcapng::Interface::single(describe(&one.radio.device)),
+                many => many
+                    .iter()
+                    .map(|s| pcapng::Interface {
+                        name: s.name.clone(),
+                        description: describe(&s.radio.device),
+                    })
+                    .collect(),
+            };
+            let writer = match no_write {
                 true => None,
-                false => Some(pcapng::Writer::new(&output_dir, limits, description)?),
+                false => Some(pcapng::Writer::new(&output_dir, limits, interfaces)?),
             };
             let output = (!no_write).then(|| output_dir.display().to_string());
-            let options = capture::Options {
-                targets,
-                bands: scan.bands,
-                cells,
-                plmn,
-                scan_top: scan.top,
-                probe_seconds: scan.probe_seconds,
-                dwell: Duration::from_secs(dwell.max(10)),
-                stall: Duration::from_secs(stall_seconds.max(10)),
-                drop_paging,
-                forward: gsmtap_udp,
+            // Lines on stderr and in the log say which radio they are about.
+            let prefix = |s: &Station| match several {
+                true => format!("{}: ", s.name),
+                false => String::new(),
             };
             if interactive {
-                let model = Arc::new(model::Model::new(r.device.clone(), output));
-                run_tui(r, s, writer, options, model)?;
+                let model = Arc::new(model::Model::new(
+                    stations
+                        .iter()
+                        .map(|s| (s.name.clone(), s.radio.device.clone()))
+                        .collect(),
+                    output,
+                ));
+                let prefixes: Vec<String> = stations.iter().map(prefix).collect();
+                run_tui(stations, writer, model, prefixes)?;
             } else {
                 eprintln!(
                     "info: cellcap {} starting; device {}, output {}",
                     env!("CARGO_PKG_VERSION"),
-                    r.device,
+                    stations
+                        .iter()
+                        .map(|s| s.radio.device.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" and "),
                     output.unwrap_or_else(|| "none (--no-write)".into())
                 );
-                let rep = if stream {
-                    capture::Reporter::Stream(live::Live::new(colour))
-                } else {
-                    capture::Reporter::Headless
-                };
-                capture::run(&r, &s, writer.as_mut(), rep, &options)?;
+                run_all(&stations, writer, |i| {
+                    let s = &stations[i];
+                    if stream {
+                        let tag = several.then(|| s.name.clone());
+                        capture::Reporter::Stream(live::Live::new(colour, tag), prefix(s))
+                    } else {
+                        capture::Reporter::Headless(prefix(s))
+                    }
+                })?;
             }
         }
     }
@@ -779,11 +959,10 @@ fn main() -> Result<()> {
 
 /// Run the capture loop on a worker thread and the dashboard on this one.
 fn run_tui(
-    r: radio::Radio,
-    s: UdpSocket,
+    stations: Vec<Station>,
     writer: Option<pcapng::Writer>,
-    options: capture::Options,
     model: Arc<model::Model>,
+    prefixes: Vec<String>,
 ) -> Result<()> {
     // Everything the capture loop would print to stderr (the scan, the writer)
     // is routed into the dashboard's log instead of over the screen.
@@ -794,14 +973,9 @@ fn run_tui(
     let worker = std::thread::Builder::new()
         .name("capture".into())
         .spawn(move || {
-            let mut writer = writer;
-            let res = capture::run(
-                &r,
-                &s,
-                writer.as_mut(),
-                capture::Reporter::Tui(feed),
-                &options,
-            );
+            let res = run_all(&stations, writer, |i| {
+                capture::Reporter::Tui(feed.clone(), i, prefixes[i].clone())
+            });
             if let Err(e) = &res {
                 *err_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{e:#}"));
             }
@@ -820,6 +994,18 @@ fn run_tui(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radios_get_distinct_names() {
+        use radio::Kind::*;
+        let names = station_names(&[
+            (None, Uhd),
+            (None, HackRf),
+            (Some("roof".into()), HackRf),
+            (None, HackRf),
+        ]);
+        assert_eq!(names, ["usrp", "hackrf", "roof", "hackrf2"]);
+    }
 
     #[test]
     fn banner_without_colour_has_no_escape_codes() {

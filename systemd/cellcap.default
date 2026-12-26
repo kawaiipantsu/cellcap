@@ -7,6 +7,7 @@
 #   CELLCAP_ARGS="--device rtl=0 --plmn 23801 --cells 2"   two cells of one network
 #   CELLCAP_ARGS="--device rtl=0 --freq 937.2M"            one fixed channel
 #   CELLCAP_ARGS="--device hackrf=0 --band DCS1800"        HackRF, 1800 MHz band
+#   CELLCAP_ARGS="--radio 'uhd cells=5' --radio 'hackrf=0 arfcn=7,11'"   two SDRs at once
 #
 # Add --drop-paging to leave other subscribers' identities out of the captures.
 CELLCAP_ARGS="--device rtl=0"

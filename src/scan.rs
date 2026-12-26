@@ -73,33 +73,48 @@ pub fn drain(socket: &UdpSocket) {
     let _ = socket.set_nonblocking(false);
 }
 
-/// Decode one channel for up to `seconds` and report what was heard. Stops
-/// early once the cell has identified itself.
+/// Decode a group of channels at once for up to `seconds` and report what was
+/// heard on each, in the same order. Stops early once every cell has identified
+/// itself.
 pub fn probe(
     radio: &Radio,
     socket: &UdpSocket,
-    hz: u64,
+    channels: &[u64],
     seconds: u64,
-) -> Result<(usize, Option<Cell>)> {
+) -> Result<Vec<(usize, Option<Cell>)>> {
     drain(socket);
-    let mut child = radio.decoder(hz)?;
+    let arfcns: Vec<Option<u16>> = channels.iter().map(|hz| freq::hz_to_arfcn(*hz)).collect();
+    let mut heard = vec![(0usize, None); channels.len()];
+    let mut child = radio.receiver(channels)?;
     let deadline = Instant::now() + Duration::from_secs(seconds);
-    let (mut frames, mut cell) = (0usize, None);
     let mut buf = [0u8; 2048];
-    while Instant::now() < deadline && !crate::stopping() && cell.is_none() {
+    while Instant::now() < deadline
+        && !crate::stopping()
+        && heard
+            .iter()
+            .any(|(_, cell): &(usize, Option<Cell>)| cell.is_none())
+    {
         if matches!(child.try_wait(), Ok(Some(_))) {
             break;
         }
         let Ok(n) = socket.recv(&mut buf) else {
             continue;
         };
+        let Some(header) = gsmtap::header(&buf[..n]) else {
+            continue;
+        };
+        let Some(i) = arfcns.iter().position(|a| *a == Some(header.arfcn)) else {
+            continue;
+        };
         if matches!(gsmtap::kind(&buf[..n]), Kind::SystemInfo(_)) {
-            frames += 1;
-            cell = gsmtap::cell(&buf[..n]);
+            heard[i].0 += 1;
+            if let Some(cell) = gsmtap::cell(&buf[..n]) {
+                heard[i].1 = Some(cell);
+            }
         }
     }
     radio::stop(&mut child);
-    Ok((frames, cell))
+    Ok(heard)
 }
 
 /// Scan the bands for cells. RTL-SDR, HackRF and USRP devices use cellcap's own
@@ -142,32 +157,42 @@ pub fn scan(
             picks.len(),
             band.name
         );
-        for c in picks {
+        let channels: Vec<u64> = picks.iter().map(|c| c.hz).collect();
+        for group in radio.groups(&channels) {
             if crate::stopping() {
                 break;
             }
-            let (frames, cell) = probe(radio, socket, c.hz, probe_seconds)?;
-            eprintln!(
-                "info: ARFCN {} ({}, {:.1} dB): {}",
-                c.arfcn,
-                freq::mhz(c.hz),
-                c.power_db,
-                match &cell {
-                    Some(cell) => format!(
-                        "cell MCC {} MNC {} LAC {} CID {}",
-                        cell.mcc, cell.mnc, cell.lac, cell.cid
-                    ),
-                    None if frames > 0 => format!("{frames} broadcast frame(s), no identity yet"),
-                    None => "no broadcast channel (traffic carrier or not GSM)".into(),
-                }
-            );
-            let fd = Found {
-                candidate: c,
-                frames,
-                cell,
-            };
-            on_found(&fd);
-            found.push(fd);
+            for (hz, (frames, cell)) in
+                group
+                    .iter()
+                    .zip(probe(radio, socket, &group, probe_seconds)?)
+            {
+                let Some(c) = picks.iter().find(|c| c.hz == *hz).cloned() else {
+                    continue;
+                };
+                eprintln!(
+                    "info: ARFCN {} ({}, {:.1} dB): {}",
+                    c.arfcn,
+                    freq::mhz(c.hz),
+                    c.power_db,
+                    match &cell {
+                        Some(cell) => format!(
+                            "cell MCC {} MNC {} LAC {} CID {}",
+                            cell.mcc, cell.mnc, cell.lac, cell.cid
+                        ),
+                        None if frames > 0 =>
+                            format!("{frames} broadcast frame(s), no identity yet"),
+                        None => "no broadcast channel (traffic carrier or not GSM)".into(),
+                    }
+                );
+                let fd = Found {
+                    candidate: c,
+                    frames,
+                    cell,
+                };
+                on_found(&fd);
+                found.push(fd);
+            }
         }
     }
     // Identified cells first, then by power.

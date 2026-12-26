@@ -358,14 +358,17 @@ impl Dedup {
 
 pub struct Live {
     colour: bool,
+    /// Name of the radio, shown when there are several.
+    radio: Option<String>,
     dedup: Dedup,
     hidden: u64,
 }
 
 impl Live {
-    pub fn new(colour: bool) -> Self {
+    pub fn new(colour: bool, radio: Option<String>) -> Self {
         Self {
             colour,
+            radio,
             dedup: Dedup::default(),
             hidden: 0,
         }
@@ -401,8 +404,12 @@ impl Live {
             return;
         }
         let time = chrono::Local::now().format("%H:%M:%S%.3f").to_string();
+        let radio = match &self.radio {
+            Some(name) => format!("  {}", self.paint(DIM, &format!("{name:<8}"))),
+            None => String::new(),
+        };
         println!(
-            "{}  {}  {}  {}  {}  {}",
+            "{}{radio}  {}  {}  {}  {}  {}",
             self.paint(DIM, &time),
             self.paint(DIM, &format!("ARFCN {:<4}", header.arfcn)),
             self.paint(DIM, &format!("{:>4} dBm", header.signal_dbm)),
@@ -477,7 +484,7 @@ mod tests {
 
     #[test]
     fn repeated_system_information_is_shown_once() {
-        let mut live = Live::new(false);
+        let mut live = Live::new(false, None);
         let p = si3();
         let h = gsmtap::header(&p).unwrap();
         live.frame(&h, &p);

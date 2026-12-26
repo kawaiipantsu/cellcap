@@ -58,7 +58,16 @@ pub struct Radio {
     pub port: u16,
     /// Show the decoder's own output instead of discarding it.
     pub verbose: bool,
+    /// Receive inputs to use: 2 decodes every channel from both antennas of a B210.
+    pub antennas: u8,
+    /// Switch on the HackRF's front-end amplifier.
+    pub amp: bool,
 }
+
+/// The receiver that decodes several channels of one wide stream at once.
+const RECEIVER: &str = include_str!("rx.py");
+/// Room left between the outermost channels and the edges of the stream.
+const EDGE_HZ: u64 = 800_000;
 
 /// One power measurement: centre frequency and level in dB.
 pub type Power = (f64, f64);
@@ -144,8 +153,95 @@ impl Radio {
         v.chars().all(|c| c.is_ascii_digit()).then_some(v)
     }
 
+    /// Sample rates the device can sustain, lowest first.
+    fn rates(&self) -> &'static [u64] {
+        const M: u64 = 1_000_000;
+        match self.kind() {
+            Kind::HackRf => &[4 * M, 8 * M, 10 * M, 16 * M, 20 * M],
+            // USB 2 carries about a third of what USB 3 does.
+            Kind::Uhd if crate::uhd::usb2() => &[2 * M, 4 * M, 8 * M],
+            Kind::Uhd => &[2 * M, 4 * M, 8 * M, 10 * M, 16 * M, 20 * M],
+            Kind::RtlSdr | Kind::Other => &[2 * M, 2_400_000],
+        }
+    }
+
+    /// The lowest rate whose clean middle part covers channels this far apart.
+    fn rate_for(&self, span: u64) -> Option<u64> {
+        let need = span + EDGE_HZ;
+        self.rates().iter().copied().find(|r| r * 8 / 10 >= need)
+    }
+
+    /// Split channels into groups the device can decode at the same time.
+    pub fn groups(&self, channels: &[u64]) -> Vec<Vec<u64>> {
+        // Decoding costs most of a processor core per channel and antenna.
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let most = (cores * 3 / 4 / self.antennas.max(1) as usize).clamp(1, 8);
+        let mut sorted = channels.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut groups: Vec<Vec<u64>> = Vec::new();
+        for hz in sorted {
+            match groups.last_mut() {
+                Some(g) if g.len() < most && self.rate_for(hz - g[0]).is_some() => g.push(hz),
+                _ => groups.push(vec![hz]),
+            }
+        }
+        groups
+    }
+
+    /// Start decoding a group of channels (see [`Radio::groups`]) at once.
+    pub fn receiver(&self, channels: &[u64]) -> Result<Child> {
+        let (Some(&low), Some(&high)) = (channels.iter().min(), channels.iter().max()) else {
+            bail!("no channels to receive");
+        };
+        if channels.len() == 1 && self.antennas < 2 && self.kind() != Kind::HackRf {
+            return self.livemon(low);
+        }
+        let rate = self
+            .rate_for(high - low)
+            .ok_or_else(|| anyhow!("{} cannot cover these channels at once", self.device))?;
+        let mut c = Command::new("python3");
+        c.arg("-").arg("--device").arg(&self.device);
+        c.arg("--kind").arg(match self.kind() {
+            Kind::HackRf => "hackrf",
+            Kind::Uhd => "uhd",
+            _ => "other",
+        });
+        c.arg("--antennas").arg(self.antennas.max(1).to_string());
+        if self.amp {
+            c.arg("--amp");
+        }
+        c.arg(format!("--gain={}", self.gain))
+            .arg(format!("--ppm={}", self.ppm))
+            .arg(format!("--rate={rate}"))
+            .arg(format!("--centre={}", centre(channels)))
+            .arg(format!("--port={}", self.port))
+            .args(channels.iter().map(u64::to_string))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(if self.verbose {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            });
+        die_with_parent(&mut c);
+        let mut child = c.spawn().context("starting python3 for the receiver")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            stdin
+                .write_all(RECEIVER.as_bytes())
+                .context("handing the receiver to python3")?;
+        }
+        Ok(child)
+    }
+
     /// Start the decoder on one channel. It runs until stopped.
     pub fn decoder(&self, hz: u64) -> Result<Child> {
+        self.receiver(&[hz])
+    }
+
+    /// gr-gsm's own single-channel receiver.
+    fn livemon(&self, hz: u64) -> Result<Child> {
         let mut c = Command::new("grgsm_livemon_headless");
         c.arg("--args")
             .arg(&self.device)
@@ -184,7 +280,11 @@ impl Radio {
         c.arg("-f")
             .arg(hz.to_string())
             .arg("-g")
-            .arg(self.gain.to_string())
+            .arg(match self.kind() {
+                // Here the gain only switches the HackRF's front-end amplifier.
+                Kind::HackRf => if self.amp { "14" } else { "0" }.to_string(),
+                _ => self.gain.to_string(),
+            })
             .arg("-s")
             .arg(samp_rate.to_string())
             .arg("-p")
@@ -294,7 +394,11 @@ impl Radio {
     /// gr-osmosdr device. It hangs on UHD devices, which are swept instead.
     /// grgsm_scanner does the sweep, decode and cell identification itself.
     pub fn scan_cells(&self, band_name: &str, samp_rate: u64) -> Result<Vec<ScannedCell>> {
-        let out = std::env::temp_dir().join(format!("cellcap-scan-{}.txt", std::process::id()));
+        let out = std::env::temp_dir().join(format!(
+            "cellcap-scan-{}-{}.txt",
+            std::process::id(),
+            self.port
+        ));
         let file =
             std::fs::File::create(&out).with_context(|| format!("creating {}", out.display()))?;
         let mut c = Command::new("grgsm_scanner");
@@ -345,7 +449,11 @@ impl Radio {
         if self.kind() == Kind::Uhd {
             return self.sweep_uhd(low_hz, high_hz);
         }
-        let out = std::env::temp_dir().join(format!("cellcap-sweep-{}.csv", std::process::id()));
+        let out = std::env::temp_dir().join(format!(
+            "cellcap-sweep-{}-{}.csv",
+            std::process::id(),
+            self.port
+        ));
         let mut c = match self.kind() {
             Kind::RtlSdr => {
                 let mut c = Command::new("rtl_power");
@@ -413,6 +521,18 @@ impl Radio {
     }
 }
 
+/// Where to tune for a group of channels: the middle, moved if needed so that the
+/// receiver's own DC offset does not land on a channel.
+fn centre(channels: &[u64]) -> u64 {
+    let low = channels.iter().min().copied().unwrap_or(0);
+    let high = channels.iter().max().copied().unwrap_or(0);
+    let middle = (low + high) / 2;
+    (0..=4u64)
+        .flat_map(|n| [middle + n * 100_000, middle - n * 100_000])
+        .find(|c| channels.iter().all(|f| f.abs_diff(*c) >= 200_000))
+        .unwrap_or(middle + 300_000)
+}
+
 /// Sample rate of a USRP sweep, and the part of it clear of filter roll-off.
 const UHD_RATE: u64 = 20_000_000;
 const UHD_USABLE: u64 = 16_000_000;
@@ -420,7 +540,11 @@ const UHD_USABLE: u64 = 16_000_000;
 impl Radio {
     /// Sweep with a USRP: wide captures side by side, turned into power per bin.
     fn sweep_uhd(&self, low_hz: u64, high_hz: u64) -> Result<Vec<Power>> {
-        let out = std::env::temp_dir().join(format!("cellcap-sweep-{}.cfile", std::process::id()));
+        let out = std::env::temp_dir().join(format!(
+            "cellcap-sweep-{}-{}.cfile",
+            std::process::id(),
+            self.port
+        ));
         let mut power = Vec::new();
         let mut low = low_hz;
         while low < high_hz && !crate::stopping() {
@@ -717,11 +841,47 @@ mod tests {
             ppm: 0,
             port: 47290,
             verbose: false,
+            antennas: 1,
+            amp: false,
         };
         assert!(r("rtl=0").can_sweep());
         assert!(r("hackrf=0").can_sweep());
         assert!(r("uhd").can_sweep());
         assert!(!r("soapy=0").can_sweep());
+    }
+
+    #[test]
+    fn groups_channels_by_bandwidth() {
+        let r = |d: &str| Radio {
+            device: d.into(),
+            gain: 40.0,
+            ppm: 0,
+            port: 47290,
+            verbose: false,
+            antennas: 1,
+            amp: false,
+        };
+        let hz = |a: u16| crate::freq::arfcn_to_hz(a).unwrap();
+        // 932.6 to 937.2 MHz fits a HackRF, but not an RTL-SDR's 2.4 MHz.
+        let cells = [hz(7), hz(11), hz(1012), hz(1016)];
+        assert_eq!(r("hackrf=0").groups(&cells).len(), 1);
+        assert_eq!(
+            r("rtl=0").groups(&cells),
+            vec![vec![hz(1012), hz(1016)], vec![hz(7), hz(11)]]
+        );
+        // The two ends of GSM 900 never fit together.
+        assert_eq!(r("hackrf=0").groups(&[hz(975), hz(124)]).len(), 2);
+        assert!(r("hackrf=0").groups(&[]).is_empty());
+        // Tuning keeps the DC offset off every channel.
+        for set in [
+            &cells[..],
+            &[hz(7)],
+            &[hz(7), hz(9)],
+            &[hz(7), hz(8), hz(9)],
+        ] {
+            let c = centre(set);
+            assert!(set.iter().all(|f| f.abs_diff(c) >= 200_000), "{set:?} {c}");
+        }
     }
 
     #[test]
@@ -732,6 +892,8 @@ mod tests {
             ppm: 0,
             port: 47290,
             verbose: false,
+            antennas: 1,
+            amp: false,
         };
         assert_eq!(r("rtl=1").kind(), Kind::RtlSdr);
         assert_eq!(r("rtl=1").index(), Some("1"));

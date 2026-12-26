@@ -52,6 +52,33 @@ pub fn header(packet: &[u8]) -> Option<Header> {
     })
 }
 
+/// Recognises frames already received through another antenna. Both copies carry
+/// the same channel and TDMA frame number.
+#[derive(Default)]
+pub struct Copies {
+    recent: std::collections::VecDeque<[u8; 9]>,
+}
+
+impl Copies {
+    /// True the first time a frame is seen.
+    pub fn is_new(&mut self, packet: &[u8]) -> bool {
+        if packet.len() < 16 {
+            return true;
+        }
+        // Timeslot, ARFCN, frame number, channel type and sub-slot.
+        let p = packet;
+        let key = [p[3], p[4], p[5], p[8], p[9], p[10], p[11], p[12], p[14]];
+        if self.recent.contains(&key) {
+            return false;
+        }
+        if self.recent.len() >= 256 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(key);
+        true
+    }
+}
+
 /// The layer 3 message on a broadcast or common control channel: after the
 /// L2 pseudo length come the protocol discriminator and the message type.
 pub fn rr_message(packet: &[u8]) -> Option<(u8, &[u8])> {
@@ -289,6 +316,17 @@ pub mod tests {
         ];
         p.extend_from_slice(l3);
         p
+    }
+
+    #[test]
+    fn copies_from_a_second_antenna_are_recognised() {
+        let mut c = Copies::default();
+        let mut p = si3();
+        assert!(c.is_new(&p));
+        p[6] = p[6].wrapping_add(3); // the other antenna hears it at another level
+        assert!(!c.is_new(&p));
+        p[11] = p[11].wrapping_add(1); // the next frame
+        assert!(c.is_new(&p));
     }
 
     #[test]

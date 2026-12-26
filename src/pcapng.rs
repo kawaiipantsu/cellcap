@@ -41,8 +41,25 @@ fn option(body: &mut Vec<u8>, code: u16, value: &[u8]) {
     pad4(body);
 }
 
-/// Section header and one interface description.
-pub fn file_header(description: &str) -> Vec<u8> {
+/// A receiver as the capture file names it.
+#[derive(Debug, Clone)]
+pub struct Interface {
+    pub name: String,
+    pub description: String,
+}
+
+impl Interface {
+    /// The only receiver of a capture.
+    pub fn single(description: impl Into<String>) -> Vec<Interface> {
+        vec![Interface {
+            name: "gsmtap".into(),
+            description: description.into(),
+        }]
+    }
+}
+
+/// Section header and one description per interface.
+pub fn file_header(interfaces: &[Interface]) -> Vec<u8> {
     let mut shb = Vec::new();
     shb.extend(0x1A2B_3C4Du32.to_le_bytes());
     shb.extend(1u16.to_le_bytes());
@@ -56,19 +73,21 @@ pub fn file_header(description: &str) -> Vec<u8> {
     option(&mut shb, 0, &[]);
     let mut out = block(0x0A0D_0D0A, shb);
 
-    let mut idb = Vec::new();
-    idb.extend(LINKTYPE_WIRESHARK_UPPER_PDU.to_le_bytes());
-    idb.extend(0u16.to_le_bytes());
-    idb.extend(0u32.to_le_bytes());
-    option(&mut idb, 2, b"gsmtap");
-    option(&mut idb, 3, description.as_bytes());
-    option(&mut idb, 0, &[]);
-    out.extend(block(1, idb));
+    for i in interfaces {
+        let mut idb = Vec::new();
+        idb.extend(LINKTYPE_WIRESHARK_UPPER_PDU.to_le_bytes());
+        idb.extend(0u16.to_le_bytes());
+        idb.extend(0u32.to_le_bytes());
+        option(&mut idb, 2, i.name.as_bytes());
+        option(&mut idb, 3, i.description.as_bytes());
+        option(&mut idb, 0, &[]);
+        out.extend(block(1, idb));
+    }
     out
 }
 
 /// One GSMTAP frame as an enhanced packet block. Timestamps are microseconds.
-pub fn packet(timestamp_micros: u64, gsmtap: &[u8]) -> Vec<u8> {
+pub fn packet(interface: u32, timestamp_micros: u64, gsmtap: &[u8]) -> Vec<u8> {
     let mut data = Vec::with_capacity(gsmtap.len() + 16);
     data.extend(EXP_PDU_TAG_DISSECTOR_NAME.to_be_bytes());
     data.extend(8u16.to_be_bytes());
@@ -77,7 +96,7 @@ pub fn packet(timestamp_micros: u64, gsmtap: &[u8]) -> Vec<u8> {
     data.extend(gsmtap);
 
     let mut epb = Vec::with_capacity(data.len() + 24);
-    epb.extend(0u32.to_le_bytes());
+    epb.extend(interface.to_le_bytes());
     epb.extend(((timestamp_micros >> 32) as u32).to_le_bytes());
     epb.extend((timestamp_micros as u32).to_le_bytes());
     epb.extend((data.len() as u32).to_le_bytes());
@@ -114,17 +133,17 @@ struct Open {
 pub struct Writer {
     dir: PathBuf,
     limits: Limits,
-    description: String,
+    interfaces: Vec<Interface>,
     open: Option<Open>,
 }
 
 impl Writer {
-    pub fn new(dir: &Path, limits: Limits, description: String) -> Result<Self> {
+    pub fn new(dir: &Path, limits: Limits, interfaces: Vec<Interface>) -> Result<Self> {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         Ok(Self {
             dir: dir.to_path_buf(),
             limits,
-            description,
+            interfaces,
             open: None,
         })
     }
@@ -143,7 +162,7 @@ impl Writer {
             .mode(0o640)
             .open(&path)
             .with_context(|| format!("creating {}", path.display()))?;
-        let header = file_header(&self.description);
+        let header = file_header(&self.interfaces);
         let mut file = BufWriter::new(file);
         file.write_all(&header)?;
         eprintln!("info: writing {}", path.display());
@@ -155,8 +174,18 @@ impl Writer {
         }))
     }
 
-    /// Append one frame, opening or rotating the file as needed.
+    /// Append one frame from the only interface.
     pub fn write(&mut self, timestamp_micros: u64, gsmtap: &[u8]) -> Result<()> {
+        self.write_from(0, timestamp_micros, gsmtap)
+    }
+
+    /// Append one frame, opening or rotating the file as needed.
+    pub fn write_from(
+        &mut self,
+        interface: u32,
+        timestamp_micros: u64,
+        gsmtap: &[u8],
+    ) -> Result<()> {
         let due = self.open.as_ref().is_some_and(|o| {
             o.since.elapsed() >= self.limits.rotate_after || o.bytes >= self.limits.rotate_bytes
         });
@@ -164,7 +193,7 @@ impl Writer {
             self.close()?;
             self.prune();
         }
-        let record = packet(timestamp_micros, gsmtap);
+        let record = packet(interface, timestamp_micros, gsmtap);
         let open = match self.open.as_mut() {
             Some(o) => o,
             None => self.start()?,
@@ -258,8 +287,11 @@ mod tests {
 
     #[test]
     fn blocks_are_well_formed() {
-        let mut b = file_header("test");
+        let two = [Interface::single("one"), Interface::single("two")].concat();
+        assert_eq!(blocks(&file_header(&two)), vec![0x0A0D_0D0A, 1, 1]);
+        let mut b = file_header(&two[..1]);
         b.extend(packet(
+            0,
             1_795_000_000_000_000,
             &[2, 4, 1, 0, 0, 11, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0x49],
         ));
@@ -275,7 +307,7 @@ mod tests {
             rotate_bytes: 400,
             max_total_bytes: 900,
         };
-        let mut w = Writer::new(&dir, limits, "test".into()).unwrap();
+        let mut w = Writer::new(&dir, limits, Interface::single("test")).unwrap();
         // A foreign file in the directory is never touched.
         fs::write(dir.join("notes.txt"), vec![0u8; 5000]).unwrap();
         for _ in 0..60 {

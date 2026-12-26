@@ -160,6 +160,21 @@ fn resolve(args: &str) -> Result<(String, Board)> {
     Ok((complete(args, &board, configured_image())?, board))
 }
 
+/// True if the attached USRP is on a USB 2 link, which limits its bandwidth.
+pub fn usb2() -> bool {
+    let read = |p: PathBuf| std::fs::read_to_string(p).unwrap_or_default();
+    let Ok(devices) = std::fs::read_dir("/sys/bus/usb/devices") else {
+        return false;
+    };
+    devices.flatten().any(|d| {
+        read(d.path().join("idVendor")).trim() == "2500"
+            && read(d.path().join("speed"))
+                .trim()
+                .parse::<f64>()
+                .is_ok_and(|mbps| mbps < 5000.0)
+    })
+}
+
 /// gr-osmosdr device arguments (`uhd,...`) made ready to use. A B210 receives on
 /// its first input unless `subdev=` says otherwise (`subdev=A:B` is the second).
 pub fn osmosdr_args(device: &str) -> Result<String> {

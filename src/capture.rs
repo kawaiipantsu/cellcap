@@ -15,7 +15,7 @@ use crate::scan;
 use anyhow::{bail, Result};
 use std::collections::HashSet;
 use std::net::UdpSocket;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub struct Options {
@@ -28,7 +28,7 @@ pub struct Options {
     pub plmn: Option<String>,
     pub scan_top: usize,
     pub probe_seconds: u64,
-    /// Time on each channel when there are several.
+    /// Time on each group of channels when they do not all fit at once.
     pub dwell: Duration,
     /// Restart the decoder when nothing arrives for this long.
     pub stall: Duration,
@@ -40,44 +40,46 @@ pub struct Options {
 
 /// Where the capture loop sends what it sees.
 pub enum Reporter {
-    /// Plain lines on stderr (the service and non-interactive runs).
-    Headless,
-    /// The readable one-line-per-message view on stdout.
-    Stream(Live),
-    /// The shared model the interactive TUI draws.
-    Tui(Arc<Model>),
+    /// Plain lines on stderr (the service and non-interactive runs), starting
+    /// with this prefix.
+    Headless(String),
+    /// The readable one-line-per-message view on stdout, and the prefix for the
+    /// lines on stderr.
+    Stream(Live, String),
+    /// The shared model the interactive TUI draws, and this radio's index in it.
+    Tui(Arc<Model>, usize, String),
 }
 
 impl Reporter {
     fn info(&mut self, msg: &str) {
         match self {
-            Reporter::Headless | Reporter::Stream(_) => eprintln!("info: {msg}"),
-            Reporter::Tui(m) => m.log(Level::Info, msg),
+            Reporter::Headless(p) | Reporter::Stream(_, p) => eprintln!("info: {p}{msg}"),
+            Reporter::Tui(m, _, p) => m.log(Level::Info, &format!("{p}{msg}")),
         }
     }
 
     fn warn(&mut self, msg: &str) {
         match self {
-            Reporter::Headless | Reporter::Stream(_) => eprintln!("warning: {msg}"),
-            Reporter::Tui(m) => m.log(Level::Warn, msg),
+            Reporter::Headless(p) | Reporter::Stream(_, p) => eprintln!("warning: {p}{msg}"),
+            Reporter::Tui(m, _, p) => m.log(Level::Warn, &format!("{p}{msg}")),
         }
     }
 
     fn phase(&mut self, phase: Phase) {
-        if let Reporter::Tui(m) = self {
-            m.set_phase(phase);
+        if let Reporter::Tui(m, radio, _) = self {
+            m.set_phase(*radio, phase);
         }
     }
 
     /// The decoder has moved to a channel.
     fn channel(&mut self, label: &str) {
         match self {
-            Reporter::Headless => eprintln!("info: capturing {label}"),
-            Reporter::Stream(l) => l.heading(&format!("Listening on {label}")),
-            Reporter::Tui(m) => {
-                m.set_channel(label);
-                m.log(Level::Info, &format!("capturing {label}"));
+            Reporter::Stream(l, p) => l.heading(&format!("{p}Listening on {label}")),
+            Reporter::Tui(m, radio, _) => {
+                m.set_channel(*radio, label);
+                self.info(&format!("capturing {label}"));
             }
+            Reporter::Headless(_) => self.info(&format!("capturing {label}")),
         }
     }
 
@@ -87,11 +89,9 @@ impl Reporter {
             "cell on ARFCN {arfcn}: MCC {} MNC {} LAC {} CID {} ({dbm} dBm)",
             cell.mcc, cell.mnc, cell.lac, cell.cid
         );
-        match self {
-            // The stream view shows the cell in its message lines already.
-            Reporter::Headless => eprintln!("info: {text}"),
-            Reporter::Stream(_) => {}
-            Reporter::Tui(m) => m.log(Level::Info, &text),
+        // The stream view shows the cell in its message lines already.
+        if !matches!(self, Reporter::Stream(..)) {
+            self.info(&text);
         }
     }
 
@@ -99,9 +99,10 @@ impl Reporter {
     /// while the scan runs, so the operator sees cells appearing rather than a
     /// blank screen; the headless and stream views already print scan lines.
     fn scanned(&mut self, f: &scan::Found) {
-        if let Reporter::Tui(m) = self {
+        if let Reporter::Tui(m, radio, _) = self {
             if let Some(cell) = &f.cell {
                 m.note_scan_cell(
+                    *radio,
                     f.candidate.arfcn,
                     cell.clone(),
                     f.candidate.power_db,
@@ -113,16 +114,16 @@ impl Reporter {
 
     fn frame(&mut self, header: &gsmtap::Header, frame: &[u8]) {
         match self {
-            Reporter::Headless => {}
-            Reporter::Stream(l) => l.frame(header, frame),
-            Reporter::Tui(m) => m.frame(header, frame),
+            Reporter::Headless(_) => {}
+            Reporter::Stream(l, _) => l.frame(header, frame),
+            Reporter::Tui(m, radio, _) => m.frame(*radio, header, frame),
         }
     }
 
     /// Push the written/dropped totals to the model (TUI only).
     fn totals(&mut self, written: u64, dropped: u64) {
-        if let Reporter::Tui(m) = self {
-            m.set_written(written, dropped);
+        if let Reporter::Tui(m, radio, _) = self {
+            m.set_written(*radio, written, dropped);
         }
     }
 
@@ -133,9 +134,9 @@ impl Reporter {
             c.frames(), c.system_info, c.paging, c.assignments, c.other, c.written, c.dropped
         );
         match self {
-            Reporter::Headless => eprintln!("info: {text}"),
-            Reporter::Stream(l) => l.summary(&text),
-            Reporter::Tui(m) => m.set_written(c.written, c.dropped),
+            Reporter::Headless(_) => self.info(&text),
+            Reporter::Stream(l, p) => l.summary(&format!("{p}{text}")),
+            Reporter::Tui(..) => self.totals(c.written, c.dropped),
         }
     }
 }
@@ -191,11 +192,46 @@ fn pick(radio: &Radio, socket: &UdpSocket, rep: &mut Reporter, o: &Options) -> R
     }
 }
 
-/// `writer` is `None` when nothing is to be saved.
+/// The capture file, shared by all radios, and this radio's interface in it.
+#[derive(Clone, Copy)]
+pub struct Output<'a> {
+    pub writer: &'a Mutex<Writer>,
+    pub interface: u32,
+}
+
+impl Output<'_> {
+    fn lock(&self) -> MutexGuard<'_, Writer> {
+        self.writer.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// How a group of channels is shown.
+fn describe(group: &[u64]) -> String {
+    let one = |hz: &u64| match freq::hz_to_arfcn(*hz) {
+        Some(a) => format!("{} (ARFCN {a})", freq::mhz(*hz)),
+        None => freq::mhz(*hz),
+    };
+    match group {
+        [hz] => one(hz),
+        _ => {
+            let names: Vec<String> = group
+                .iter()
+                .map(|hz| match freq::hz_to_arfcn(*hz) {
+                    Some(a) => a.to_string(),
+                    None => freq::mhz(*hz),
+                })
+                .collect();
+            format!("{} channels (ARFCN {})", group.len(), names.join(", "))
+        }
+    }
+}
+
+/// Capture with one radio until asked to stop. `output` is `None` when nothing
+/// is to be saved.
 pub fn run(
     radio: &Radio,
     socket: &UdpSocket,
-    mut writer: Option<&mut Writer>,
+    output: Option<Output>,
     mut rep: Reporter,
     o: &Options,
 ) -> Result<()> {
@@ -206,8 +242,10 @@ pub fn run(
     let mut failures = 0u32;
     let mut next = 0usize;
     let mut buf = [0u8; 2048];
-    if let Some(w) = writer.as_deref_mut() {
-        w.prune();
+    let mut copies = gsmtap::Copies::default();
+    let mut rescans = crate::rescans();
+    if let Some(w) = &output {
+        w.lock().prune();
     }
 
     // Optional remote mirror: a UDP socket that re-emits each GSMTAP frame to a
@@ -231,15 +269,14 @@ pub fn run(
             next = 0;
             continue;
         }
-        let hz = targets[next % targets.len()];
+        // Channels that fit in the radio's bandwidth are received together.
+        let groups = radio.groups(&targets);
+        let group = &groups[next % groups.len()];
         next += 1;
-        let label = match freq::hz_to_arfcn(hz) {
-            Some(a) => format!("{} (ARFCN {a})", freq::mhz(hz)),
-            None => freq::mhz(hz),
-        };
+        let label = describe(group);
         rep.channel(&label);
         scan::drain(socket);
-        let mut child = radio.decoder(hz)?;
+        let mut child = radio.receiver(group)?;
         let started = Instant::now();
         let (mut last_frame, mut last_flush, mut last_report) = (started, started, started);
         let mut heard = false;
@@ -248,10 +285,11 @@ pub fn run(
             if crate::stopping() {
                 break "stopping";
             }
-            if crate::take_rescan() {
+            if crate::rescans() != rescans {
+                rescans = crate::rescans();
                 break "rescan";
             }
-            if targets.len() > 1 && started.elapsed() >= o.dwell {
+            if groups.len() > 1 && started.elapsed() >= o.dwell {
                 break "dwell";
             }
             if let Ok(Some(status)) = child.try_wait() {
@@ -267,13 +305,13 @@ pub fn run(
                 break "failed";
             }
             if last_flush.elapsed() >= Duration::from_secs(2) {
-                if let Some(w) = writer.as_deref_mut() {
-                    w.flush()?;
+                if let Some(w) = &output {
+                    w.lock().flush()?;
                 }
                 rep.totals(stats.written, stats.dropped);
                 last_flush = Instant::now();
             }
-            let every = if matches!(rep, Reporter::Headless) {
+            let every = if matches!(rep, Reporter::Headless(_)) {
                 300
             } else {
                 30
@@ -291,6 +329,9 @@ pub fn run(
             };
             last_frame = Instant::now();
             heard = true;
+            if radio.antennas > 1 && !copies.is_new(frame) {
+                continue; // already received through the other antenna
+            }
             let kind = gsmtap::kind(frame);
             if let Some(cell) = gsmtap::cell(frame) {
                 if cells.insert((header.arfcn, cell.clone())) {
@@ -308,15 +349,16 @@ pub fn run(
                 // must not stop the capture.
                 let _ = f.send(frame);
             }
-            if let Some(w) = writer.as_deref_mut() {
-                w.write(pcapng::now_micros(), frame)?;
+            if let Some(w) = &output {
+                w.lock()
+                    .write_from(w.interface, pcapng::now_micros(), frame)?;
                 stats.written += 1;
             }
         };
 
         radio::stop(&mut child);
-        if let Some(w) = writer.as_deref_mut() {
-            w.flush()?;
+        if let Some(w) = &output {
+            w.lock().flush()?;
         }
         rep.totals(stats.written, stats.dropped);
         if outcome == "rescan" {
@@ -348,8 +390,19 @@ pub fn run(
         stats.dropped,
         cells.len()
     ));
-    if let Some(w) = writer {
-        w.close()?;
-    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channels_are_named() {
+        assert_eq!(describe(&[937_200_000]), "937.2 MHz (ARFCN 11)");
+        assert_eq!(
+            describe(&[936_400_000, 937_200_000]),
+            "2 channels (ARFCN 7, 11)"
+        );
+    }
 }

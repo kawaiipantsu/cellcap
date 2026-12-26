@@ -194,9 +194,10 @@ mod tests {
 
     #[test]
     fn summarises_a_written_file() {
-        let mut bytes = pcapng::file_header("test");
-        bytes.extend(pcapng::packet(1_700_000_000_000_000, &si3()));
+        let mut bytes = pcapng::file_header(&pcapng::Interface::single("test"));
+        bytes.extend(pcapng::packet(0, 1_700_000_000_000_000, &si3()));
         bytes.extend(pcapng::packet(
+            0,
             1_700_000_002_000_000,
             &crate::gsmtap::tests::frame(2, &[0x25, 0x06, 0x21, 0x00, 0x05, 0xF4, 1, 2, 3, 4]),
         ));

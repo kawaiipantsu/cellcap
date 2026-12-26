@@ -375,11 +375,39 @@ different FPGA. This applies to `cellcap lte` too. `cellcap check` shows which i
 GSM uses the first receive input; add `subdev=A:B` for the second
 (`--device uhd,subdev=A:B`). GSM works over USB 2, but LTE needs a USB 3 port and cable.
 
-On a **HackRF**, `--gain 14` or more switches on its front-end amplifier and lower values leave it
-off. If a strong cell does not decode, try `--gain 0`: a damaged amplifier weakens the signal.
-
 `run --freq`/`--arfcn` and `decode` pass `--device` to gr-gsm, so they work on any
 gr-osmosdr device. A B210's wider bandwidth also makes it the base for LTE capture.
+
+### Several cells and several SDRs at once
+
+Every cell that fits in an SDR's bandwidth is decoded **at the same time**: about 16 MHz with a
+HackRF or a USRP on USB 3, 1.1 MHz with an RTL-SDR. Only cells further apart than that take turns
+(`--dwell`).
+
+```bash
+cellcap run --device hackrf=0 --arfcn 7 --arfcn 11 --arfcn 1016    # three cells, one SDR
+cellcap run --device uhd --cells 5                                 # scan, then the best five
+```
+
+Give `--radio` once per SDR to run several side by side, on the same or on different bands:
+
+```bash
+cellcap run -i --radio "uhd cells=5 antennas=2" --radio "hackrf=0 band=DCS1800 cells=3"
+cellcap run --stream --radio "uhd arfcn=1012,1016" --radio "hackrf=0 gain=50 arfcn=7,11"
+```
+
+A radio is its device followed by settings: `name`, `gain`, `ppm`, `band`, `arfcn`, `freq`, `cells`,
+`plmn`, `antennas`, `amp`. Anything left out comes from the ordinary options (`--gain`, `--cells`,
+...). All radios write to one capture file, each as its own interface; in Wireshark, filter on
+`frame.interface_name == "hackrf"`. If one radio fails, the others continue.
+
+- **Two antennas:** `antennas=2` (or `--antennas 2`) decodes each cell from both receive inputs of a
+  B210 and keeps every frame that either one got. It brings in weak cells; strong ones gain nothing.
+  Both inputs share one tuner, so they always listen to the same band. For two bands at once, use
+  two SDRs.
+- **HackRF gain** is shared between its IF and baseband stages. The front-end amplifier stays off
+  unless you add `amp=1` (or `--amp`).
+- Decoding takes most of a processor core per cell and antenna.
 
 ---
 

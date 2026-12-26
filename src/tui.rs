@@ -5,7 +5,7 @@
 //! Tabs: Overview, Live, Cells, Captures, Log. It only reads — quitting here
 //! asks the capture loop to stop, it does not touch the radio directly.
 
-use crate::model::{FeedLine, Level, Model, Phase, Snapshot};
+use crate::model::{FeedLine, Level, Model, Phase, RadioState, Snapshot};
 use crate::{banner_plain, request_rescan, request_stop, stopping};
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -314,7 +314,13 @@ fn status_bar(f: &mut Frame, snap: &Snapshot, area: Rect, tick: usize) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled("   device ", Style::default().fg(Color::DarkGray)),
-        Span::raw(snap.device.clone()),
+        Span::raw(
+            snap.radios
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
         Span::styled("   up ", Style::default().fg(Color::DarkGray)),
         Span::raw(human_dur(snap.uptime)),
         Span::styled("   frames ", Style::default().fg(Color::DarkGray)),
@@ -386,8 +392,30 @@ fn overview(f: &mut Frame, snap: &Snapshot, area: Rect) {
         left,
     );
 
-    // Right: top cells and the capture directory total.
+    // Right: the radios, top cells and the capture directory total.
     let mut right_text: Vec<Line> = Vec::new();
+    right_text.push(Line::styled(
+        " Radios",
+        Style::default().add_modifier(Modifier::BOLD),
+    ));
+    for r in &snap.radios {
+        right_text.push(Line::from(vec![
+            Span::styled(
+                format!("   {:<9}", r.name),
+                Style::default().fg(Color::LightBlue),
+            ),
+            Span::styled(
+                format!("{:<10}", r.phase.label()),
+                Style::default().fg(phase_colour(r.phase)),
+            ),
+            Span::raw(format!("{} frames  {}", r.counts.frames(), r.channel)),
+        ]));
+        right_text.push(Line::styled(
+            format!("             {}", r.device),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    right_text.push(Line::raw(""));
     right_text.push(Line::styled(
         " Cells seen",
         Style::default().add_modifier(Modifier::BOLD),
@@ -445,9 +473,18 @@ fn overview(f: &mut Frame, snap: &Snapshot, area: Rect) {
     );
 }
 
-fn feed_line(l: &FeedLine) -> Line<'static> {
+fn feed_line(l: &FeedLine, radios: &[RadioState]) -> Line<'static> {
+    // Which radio heard it matters only when there are several.
+    let radio = match radios {
+        [_, _, ..] => radios
+            .get(l.radio)
+            .map(|r| format!("  {:<8}", r.name))
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
     Line::from(vec![
         Span::styled(l.time.clone(), Style::default().fg(Color::DarkGray)),
+        Span::styled(radio, Style::default().fg(Color::LightBlue)),
         Span::raw("  "),
         Span::styled(
             format!("ARFCN {:<4}", l.arfcn),
@@ -482,7 +519,10 @@ fn live(f: &mut Frame, snap: &Snapshot, area: Rect) {
     f.render_widget(block, area);
     let h = inner.height as usize;
     let start = snap.feed.len().saturating_sub(h);
-    let lines: Vec<Line> = snap.feed[start..].iter().map(feed_line).collect();
+    let lines: Vec<Line> = snap.feed[start..]
+        .iter()
+        .map(|l| feed_line(l, &snap.radios))
+        .collect();
     f.render_widget(Paragraph::new(lines), inner);
 }
 

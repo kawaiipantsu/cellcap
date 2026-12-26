@@ -240,6 +240,7 @@ fn collect(
     scan::drain(socket);
     let mut child = radio.decoder(hz)?;
     let mut buf = [0u8; 2048];
+    let mut copies = crate::gsmtap::Copies::default();
     let mut next_tick = Instant::now() + Duration::from_secs(15);
     let mut last_frame = Instant::now();
     while Instant::now() < deadline && !crate::stopping() {
@@ -254,6 +255,9 @@ fn collect(
         }
         if let Ok(n) = socket.recv(&mut buf) {
             let frame = &buf[..n];
+            if radio.antennas > 1 && !copies.is_new(frame) {
+                continue; // already received through the other antenna
+            }
             obs.note(frame);
             if let Some(w) = writer.as_deref_mut() {
                 w.write(crate::pcapng::now_micros(), frame)?;
@@ -792,7 +796,11 @@ pub fn run(radio: &Radio, socket: &UdpSocket, hz: u64, opts: &Opts) -> Result<()
                 rotate_bytes: 200 * 1024 * 1024,
                 max_total_bytes: 4000 * 1024 * 1024,
             };
-            let w = crate::pcapng::Writer::new(dir, limits, format!("cellcap audit-cell {label}"))?;
+            let w = crate::pcapng::Writer::new(
+                dir,
+                limits,
+                crate::pcapng::Interface::single(format!("cellcap audit-cell {label}")),
+            )?;
             eprintln!("  saving frames to {}", dir.display());
             Some(w)
         }

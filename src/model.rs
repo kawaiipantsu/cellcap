@@ -31,6 +31,15 @@ impl Counts {
         self.system_info + self.paging + self.assignments + self.other
     }
 
+    pub fn add(&mut self, other: &Counts) {
+        self.system_info += other.system_info;
+        self.paging += other.paging;
+        self.assignments += other.assignments;
+        self.other += other.other;
+        self.written += other.written;
+        self.dropped += other.dropped;
+    }
+
     pub fn note(&mut self, kind: &Kind) {
         match kind {
             Kind::SystemInfo(_) => self.system_info += 1,
@@ -42,8 +51,9 @@ impl Counts {
 }
 
 /// What the capture loop is doing right now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Phase {
+    #[default]
     Starting,
     Scanning,
     Capturing,
@@ -61,6 +71,16 @@ impl Phase {
             Phase::Stopping => "stopping",
         }
     }
+}
+
+/// One SDR and what it is doing.
+#[derive(Debug, Clone, Default)]
+pub struct RadioState {
+    pub name: String,
+    pub device: String,
+    pub phase: Phase,
+    pub channel: String,
+    pub counts: Counts,
 }
 
 /// Severity of a log line.
@@ -81,6 +101,8 @@ pub struct LogLine {
 #[derive(Debug, Clone)]
 pub struct FeedLine {
     pub time: String,
+    /// Index of the radio that received it.
+    pub radio: usize,
     pub arfcn: u16,
     pub dbm: i8,
     /// GSMTAP channel the frame came on (for the channel column).
@@ -93,6 +115,8 @@ pub struct FeedLine {
 /// A cell seen during this run, with how often and how strongly.
 #[derive(Debug, Clone)]
 pub struct CellStat {
+    /// Index of the radio that last heard it.
+    pub radio: usize,
     pub arfcn: u16,
     pub cell: Cell,
     pub signal_dbm: i8,
@@ -101,11 +125,8 @@ pub struct CellStat {
 
 struct Inner {
     started: Instant,
-    device: String,
+    radios: Vec<RadioState>,
     output: Option<String>,
-    phase: Phase,
-    channel: String,
-    counts: Counts,
     hidden: u64,
     cells: BTreeMap<(u16, u16, u16), CellStat>,
     feed: VecDeque<FeedLine>,
@@ -116,10 +137,13 @@ struct Inner {
 /// A point-in-time copy of everything the TUI draws.
 pub struct Snapshot {
     pub uptime: std::time::Duration,
-    pub device: String,
+    pub radios: Vec<RadioState>,
     pub output: Option<String>,
+    /// The most telling phase of all radios.
     pub phase: Phase,
+    /// Every channel being received.
     pub channel: String,
+    /// Totals over all radios.
     pub counts: Counts,
     pub hidden: u64,
     pub cells: Vec<CellStat>,
@@ -132,15 +156,21 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn new(device: String, output: Option<String>) -> Self {
+    /// `radios` are (name, device) pairs; their order gives each its index.
+    pub fn new(radios: Vec<(String, String)>, output: Option<String>) -> Self {
+        let radios = radios
+            .into_iter()
+            .map(|(name, device)| RadioState {
+                name,
+                device,
+                ..RadioState::default()
+            })
+            .collect();
         Self {
             inner: Mutex::new(Inner {
                 started: Instant::now(),
-                device,
+                radios,
                 output,
-                phase: Phase::Starting,
-                channel: String::new(),
-                counts: Counts::default(),
                 hidden: 0,
                 cells: BTreeMap::new(),
                 feed: VecDeque::new(),
@@ -160,14 +190,22 @@ impl Model {
         chrono::Local::now().format("%H:%M:%S%.3f").to_string()
     }
 
-    pub fn set_phase(&self, phase: Phase) {
-        self.lock().phase = phase;
+    /// Change the state of one radio.
+    fn radio(&self, radio: usize, change: impl FnOnce(&mut RadioState)) {
+        if let Some(r) = self.lock().radios.get_mut(radio) {
+            change(r);
+        }
     }
 
-    pub fn set_channel(&self, channel: &str) {
-        let mut g = self.lock();
-        g.channel = channel.to_string();
-        g.phase = Phase::Capturing;
+    pub fn set_phase(&self, radio: usize, phase: Phase) {
+        self.radio(radio, |r| r.phase = phase);
+    }
+
+    pub fn set_channel(&self, radio: usize, channel: &str) {
+        self.radio(radio, |r| {
+            r.channel = channel.to_string();
+            r.phase = Phase::Capturing;
+        });
     }
 
     pub fn log(&self, level: Level, text: &str) {
@@ -185,20 +223,24 @@ impl Model {
 
     /// Record a decoded frame: count it, remember the cell, and add a feed
     /// line unless it only repeats System Information already shown.
-    pub fn frame(&self, header: &Header, frame: &[u8]) {
+    pub fn frame(&self, radio: usize, header: &Header, frame: &[u8]) {
         let kind = gsmtap::kind(frame);
         let mut g = self.lock();
-        g.counts.note(&kind);
+        if let Some(r) = g.radios.get_mut(radio) {
+            r.counts.note(&kind);
+        }
 
         if let Some(cell) = gsmtap::cell(frame) {
             let key = (header.arfcn, cell.lac, cell.cid);
             g.cells
                 .entry(key)
                 .and_modify(|c| {
+                    c.radio = radio;
                     c.signal_dbm = header.signal_dbm;
                     c.frames += 1;
                 })
                 .or_insert(CellStat {
+                    radio,
                     arfcn: header.arfcn,
                     cell,
                     signal_dbm: header.signal_dbm,
@@ -215,6 +257,7 @@ impl Model {
         }
         let feed = FeedLine {
             time: Self::now(),
+            radio,
             arfcn: header.arfcn,
             dbm: header.signal_dbm,
             chan: header.channel,
@@ -232,7 +275,7 @@ impl Model {
     /// while scanning instead of staying blank. The signal here is the sweep
     /// power; it is refined to the real GSMTAP level once capture starts and
     /// frames for the cell arrive through [`Model::frame`].
-    pub fn note_scan_cell(&self, arfcn: u16, cell: Cell, power_db: f64, frames: u64) {
+    pub fn note_scan_cell(&self, radio: usize, arfcn: u16, cell: Cell, power_db: f64, frames: u64) {
         let mut g = self.lock();
         let key = (arfcn, cell.lac, cell.cid);
         g.cells
@@ -242,6 +285,7 @@ impl Model {
                 c.frames = c.frames.max(frames);
             })
             .or_insert(CellStat {
+                radio,
                 arfcn,
                 cell,
                 signal_dbm: power_db.round() as i8,
@@ -249,23 +293,43 @@ impl Model {
             });
     }
 
-    pub fn set_written(&self, written: u64, dropped: u64) {
-        let mut g = self.lock();
-        g.counts.written = written;
-        g.counts.dropped = dropped;
+    pub fn set_written(&self, radio: usize, written: u64, dropped: u64) {
+        self.radio(radio, |r| {
+            r.counts.written = written;
+            r.counts.dropped = dropped;
+        });
     }
 
     pub fn snapshot(&self) -> Snapshot {
         let g = self.lock();
         let mut cells: Vec<CellStat> = g.cells.values().cloned().collect();
         cells.sort_by(|a, b| b.frames.cmp(&a.frames).then(a.arfcn.cmp(&b.arfcn)));
+        let mut counts = Counts::default();
+        for r in &g.radios {
+            counts.add(&r.counts);
+        }
+        let phase = [
+            Phase::Capturing,
+            Phase::Scanning,
+            Phase::Stalled,
+            Phase::Starting,
+        ]
+        .into_iter()
+        .find(|p| g.radios.iter().any(|r| r.phase == *p))
+        .unwrap_or(Phase::Stopping);
+        let channels: Vec<&str> = g
+            .radios
+            .iter()
+            .map(|r| r.channel.as_str())
+            .filter(|c| !c.is_empty())
+            .collect();
         Snapshot {
             uptime: g.started.elapsed(),
-            device: g.device.clone(),
+            radios: g.radios.clone(),
             output: g.output.clone(),
-            phase: g.phase,
-            channel: g.channel.clone(),
-            counts: g.counts,
+            phase,
+            channel: channels.join(" + "),
+            counts,
             hidden: g.hidden,
             cells,
             feed: g.feed.iter().cloned().collect(),
@@ -279,13 +343,40 @@ mod tests {
     use super::*;
     use crate::gsmtap::tests::{frame, si3};
 
+    fn radios(devices: &[&str]) -> Vec<(String, String)> {
+        devices
+            .iter()
+            .map(|d| (d.to_string(), d.to_string()))
+            .collect()
+    }
+
     #[test]
-    fn counts_and_cells_accumulate() {
-        let m = Model::new("rtl=0".into(), Some("/tmp".into()));
+    fn radios_are_counted_apart_and_together() {
+        let m = Model::new(radios(&["uhd", "hackrf=0"]), None);
         let p = si3();
         let h = gsmtap::header(&p).unwrap();
-        m.frame(&h, &p);
-        m.frame(&h, &p); // repeat: counted, but not a second feed line
+        m.set_channel(0, "ARFCN 7");
+        m.set_phase(1, Phase::Scanning);
+        m.frame(0, &h, &p);
+        m.frame(1, &h, &p);
+        m.set_written(1, 5, 2);
+        let s = m.snapshot();
+        assert_eq!(s.radios[0].counts.frames(), 1);
+        assert_eq!(s.radios[1].counts.written, 5);
+        assert_eq!((s.counts.frames(), s.counts.written), (2, 5));
+        assert_eq!(s.phase, Phase::Capturing);
+        assert_eq!(s.channel, "ARFCN 7");
+        // The same cell from both radios is one cell, last heard by the second.
+        assert_eq!((s.cells.len(), s.cells[0].radio), (1, 1));
+    }
+
+    #[test]
+    fn counts_and_cells_accumulate() {
+        let m = Model::new(radios(&["rtl=0"]), Some("/tmp".into()));
+        let p = si3();
+        let h = gsmtap::header(&p).unwrap();
+        m.frame(0, &h, &p);
+        m.frame(0, &h, &p); // repeat: counted, but not a second feed line
         let s = m.snapshot();
         assert_eq!(s.counts.system_info, 2);
         assert_eq!(s.counts.frames(), 2);
@@ -298,14 +389,14 @@ mod tests {
 
     #[test]
     fn scan_fills_the_cells_tab_before_capture() {
-        let m = Model::new("hackrf=0".into(), None);
+        let m = Model::new(radios(&["hackrf=0"]), None);
         let cell = Cell {
             mcc: "238".into(),
             mnc: "01".into(),
             lac: 431,
             cid: 1660,
         };
-        m.note_scan_cell(11, cell, -66.4, 3);
+        m.note_scan_cell(0, 11, cell, -66.4, 3);
         let s = m.snapshot();
         assert_eq!(s.cells.len(), 1);
         assert_eq!(s.cells[0].arfcn, 11);
@@ -318,16 +409,16 @@ mod tests {
             lac: 431,
             cid: 1660,
         };
-        m.note_scan_cell(11, same, -60.0, 1);
+        m.note_scan_cell(0, 11, same, -60.0, 1);
         assert_eq!(m.snapshot().cells.len(), 1);
     }
 
     #[test]
     fn paging_makes_a_feed_line_without_a_cell() {
-        let m = Model::new("rtl=0".into(), None);
+        let m = Model::new(radios(&["rtl=0"]), None);
         let pg = frame(2, &[0x25, 0x06, 0x21, 0x00, 0x05, 0xF4, 1, 2, 3, 4]);
         let h = gsmtap::header(&pg).unwrap();
-        m.frame(&h, &pg);
+        m.frame(0, &h, &pg);
         let s = m.snapshot();
         assert_eq!(s.counts.paging, 1);
         assert_eq!(s.feed.len(), 1);
@@ -337,7 +428,7 @@ mod tests {
 
     #[test]
     fn log_is_bounded() {
-        let m = Model::new("rtl=0".into(), None);
+        let m = Model::new(radios(&["rtl=0"]), None);
         for i in 0..(LOG_CAP + 50) {
             m.log(Level::Info, &format!("line {i}"));
         }
