@@ -13,13 +13,16 @@
 //! user-plane PDSCH is only readable when not ciphered.
 
 use anyhow::{anyhow, bail, Context, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
-/// The binary we drive, and the pcap it writes into its working directory.
+/// The binary we drive, and the pcap it writes into its working directory. The
+/// name has changed between LTESniffer versions.
 pub const SNIFFER: &str = "LTESniffer";
-pub const DL_PCAP: &str = "sniffer_dl_mode.pcap";
+pub const DL_PCAPS: [&str; 2] = ["ltesniffer_dl_mode.pcap", "sniffer_dl_mode.pcap"];
+/// Size of a pcap that holds only its file header, i.e. no packets.
+const EMPTY_PCAP: u64 = 24;
 
 /// What to capture and how.
 #[derive(Debug, Clone)]
@@ -121,8 +124,17 @@ pub fn argv(job: &Job) -> Vec<String> {
     a
 }
 
+/// The pcap LTESniffer wrote in `dir` since `started`, if any.
+fn produced(dir: &Path, started: SystemTime) -> Option<PathBuf> {
+    DL_PCAPS.iter().map(|n| dir.join(n)).find(|p| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t >= started)
+    })
+}
+
 /// Run a downlink capture until interrupted (Ctrl-C / SIGTERM), then report the
-/// pcap. LTESniffer writes DL_PCAP into its working directory, so we run it in
+/// pcap. LTESniffer writes it into its working directory, so we run it in
 /// `output_dir` and move the result to a timestamped name on the way out.
 pub fn run(job: &Job) -> Result<()> {
     let bin = find_sniffer()?;
@@ -140,7 +152,7 @@ pub fn run(job: &Job) -> Result<()> {
             format!("cell {:?} / {:?} PRB", job.cell_id, job.prb)
         }
     );
-    eprintln!("info: writing {} in {}", DL_PCAP, job.output_dir.display());
+    eprintln!("info: writing to {}", job.output_dir.display());
     eprintln!("info: open it in Wireshark; the downlink is MAC-LTE (filter: mac-lte)");
 
     // LTESniffer wants real-time scheduling and the SDR; it is normally run as
@@ -153,6 +165,8 @@ pub fn run(job: &Job) -> Result<()> {
         c.stdout(Stdio::null()).stderr(Stdio::null());
     }
     let started = Instant::now();
+    // File times are coarser than the clock; allow for that.
+    let started_at = SystemTime::now() - Duration::from_secs(1);
     let mut child = c
         .spawn()
         .with_context(|| format!("starting {}", bin.display()))?;
@@ -160,7 +174,8 @@ pub fn run(job: &Job) -> Result<()> {
     // Wait for the user to stop us, or for LTESniffer to exit on its own.
     loop {
         if crate::stopping() {
-            crate::radio::stop(&mut child);
+            // LTESniffer only saves its pcap on SIGINT; SIGTERM cuts it short.
+            crate::radio::stop_with(&mut child, libc::SIGINT, Duration::from_secs(10));
             break;
         }
         match child.try_wait() {
@@ -174,28 +189,30 @@ pub fn run(job: &Job) -> Result<()> {
                 }
                 break;
             }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(200)),
             Err(e) => bail!("waiting on LTESniffer: {e}"),
         }
     }
 
     // Report / rename the pcap.
-    let produced = job.output_dir.join(DL_PCAP);
-    if produced.is_file() {
+    if let Some(produced) = produced(&job.output_dir, started_at) {
         let stamp = chrono_stamp();
         let dest = job.output_dir.join(format!("lte_dl_{stamp}.pcapng.pcap"));
         match std::fs::rename(&produced, &dest) {
             Ok(_) => {
                 let size = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
                 eprintln!("info: captured {} ({} KiB)", dest.display(), size / 1024);
+                if size <= EMPTY_PCAP {
+                    eprintln!(
+                        "warning: it holds no packets — the signal may be too weak, or the cell uses \
+                         a mode LTESniffer cannot decode; try another --gain or carrier"
+                    );
+                }
             }
             Err(_) => eprintln!("info: captured {}", produced.display()),
         }
     } else {
-        eprintln!(
-            "warning: no {} was written — LTESniffer may not have locked onto a cell",
-            DL_PCAP
-        );
+        eprintln!("warning: no pcap was written — LTESniffer may not have locked onto a cell");
     }
     Ok(())
 }
@@ -257,6 +274,23 @@ mod tests {
         assert_eq!(earfcn_to_hz(3100), Some(2_655_000_000));
         // Outside any listed band.
         assert_eq!(earfcn_to_hz(70000), None);
+    }
+
+    #[test]
+    fn finds_the_pcap_of_this_run_only() {
+        let dir = std::env::temp_dir().join(format!("cellcap-lte-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = SystemTime::now();
+        assert_eq!(produced(&dir, now), None);
+        for name in DL_PCAPS {
+            std::fs::write(dir.join(name), b"x").unwrap();
+            let earlier = now - Duration::from_secs(60);
+            assert_eq!(produced(&dir, earlier), Some(dir.join(name)));
+            // Left over from before this run.
+            assert_eq!(produced(&dir, now + Duration::from_secs(60)), None);
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]

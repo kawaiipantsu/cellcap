@@ -24,6 +24,7 @@ mod radio;
 mod scan;
 mod simaudit;
 mod tui;
+mod uhd;
 mod ui;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -305,7 +306,7 @@ enum Command {
 
 #[derive(Args)]
 struct RadioArgs {
-    /// SDR to use, as gr-osmosdr device arguments: rtl=0, hackrf=0, ...
+    /// SDR to use, as gr-osmosdr device arguments: rtl=0, hackrf=0, uhd, ...
     #[arg(long, default_value = "rtl=0", value_name = "ARGS")]
     device: String,
     /// RF gain in dB
@@ -371,6 +372,16 @@ impl RadioArgs {
             port: self.port,
             verbose: self.verbose_radio,
         }
+    }
+
+    /// The radio with its device arguments checked against the attached board:
+    /// a USRP gets the right FPGA image, or an error instead of the wrong one.
+    fn live_radio(&self) -> Result<radio::Radio> {
+        let mut r = self.radio();
+        if r.kind() == radio::Kind::Uhd {
+            r.device = uhd::osmosdr_args(&r.device)?;
+        }
+        Ok(r)
     }
 }
 
@@ -439,7 +450,7 @@ fn main() -> Result<()> {
         Command::Ui => unreachable!("handled above"),
         Command::Disclaimer => disclaimer::print(),
         Command::Scan { radio, scan } => {
-            let r = radio.radio();
+            let r = radio.live_radio()?;
             let s = socket(r.port)?;
             let found = scan::scan(
                 &r,
@@ -554,7 +565,7 @@ fn main() -> Result<()> {
                     .with_context(|| format!("ARFCN {a} is not in a known band"))?,
                 (None, None) => bail!("audit-cell needs the cell: give --arfcn or --freq"),
             };
-            let r = radio.radio();
+            let r = radio.live_radio()?;
             let s = socket(r.port)?;
             let opts = audit::Opts {
                 seconds,
@@ -596,7 +607,7 @@ fn main() -> Result<()> {
                 antennas,
                 threads,
                 gain,
-                rf_args,
+                rf_args: uhd::rf_args(&rf_args)?,
                 cell_search: cell_id.is_none(),
                 cell_id,
                 prb,
@@ -645,7 +656,10 @@ fn main() -> Result<()> {
                     bail!("decode needs the cell frequency: give --freq or --arfcn")
                 }
             };
-            let r = radio.radio();
+            let r = match cfile {
+                Some(_) => radio.radio(),
+                None => radio.live_radio()?,
+            };
             let s = socket(r.port)?;
             let limits = pcapng::Limits {
                 rotate_after: Duration::from_secs(3600),
@@ -713,7 +727,7 @@ fn main() -> Result<()> {
                 })?);
             }
             targets.dedup();
-            let r = radio.radio();
+            let r = radio.live_radio()?;
             let s = socket(r.port)?;
             let limits = pcapng::Limits {
                 rotate_after: Duration::from_secs(rotate_minutes.max(1) * 60),

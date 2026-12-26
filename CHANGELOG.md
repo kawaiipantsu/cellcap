@@ -2,6 +2,25 @@
 
 All notable changes to cellcap. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.5.0] — 2026-12-26
+
+### Added
+- **Kintex-7 B210 clones** — `--device uhd` and `lte` identify the board, load the maker's FPGA image
+  (`CELLCAP_UHD_FPGA` or `/usr/local/share/cellcap/usrp_b210_fpga.bin`) and refuse an image built
+  for another FPGA, which would hang the board. New module `src/uhd.rs`.
+- GSM on a B210 uses the first receive input by default; `subdev=A:B` selects the second.
+- **Native USRP scan** — `scan`, `run` and `audit-cell` sweep a band with a USRP in a few seconds and
+  then probe the strongest channels, as they do with an RTL-SDR or HackRF.
+
+### Fixed
+- Scanning with a USRP could hang: `grgsm_scanner` stalls when it reopens a UHD device.
+- `lte` reported that no pcap was written with current LTESniffer versions, which name the file
+  `ltesniffer_dl_mode.pcap`.
+- `lte` cut the pcap short when stopped: LTESniffer only saves it on SIGINT. A capture without
+  packets is now reported as such.
+- `check` reported the stock B210 image as usable for a clone, and looked in a folder UHD does not
+  use by default.
+
 ## [1.4.0] — 2026-11-28
 
 ### Added

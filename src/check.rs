@@ -3,9 +3,10 @@
 //! present, so missing pieces can be installed and the check re-run until
 //! everything is OK.
 
-use crate::radio;
+use crate::{radio, uhd};
 use anyhow::Result;
 use std::io::IsTerminal;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -186,9 +187,11 @@ pub fn run() -> Result<()> {
         ),
     }
     // UHD / USRP (B210 and clones). UHD init is slow, so allow more time.
+    let mut boards = Vec::new();
     match probe("uhd_find_devices", &[], 8) {
         Some((out, _)) if out.contains("Device Address") || out.contains("serial:") => {
             any_sdr = true;
+            boards = uhd::parse_boards(&out);
             let name = out
                 .lines()
                 .find(|l| l.contains("product") || l.contains("type"))
@@ -221,18 +224,32 @@ pub fn run() -> Result<()> {
             "not built — run /srv/sdr-tools/build-ltesniffer.sh (needs a B210-class SDR to run)",
         ),
     }
-    // The B210 FPGA image UHD loads on connect.
-    let b210_img = ["/usr/share/uhd/4.8.0/images", "/usr/share/uhd/images"]
-        .iter()
-        .map(|d| std::path::Path::new(d).join("usrp_b210_fpga.bin"))
-        .find(|p| p.is_file());
-    match b210_img {
-        Some(p) => r.line(State::Ok, "B210 FPGA image", &p.display().to_string()),
-        None => r.line(
-            State::Optional,
-            "B210 FPGA image",
-            "run `uhd_images_downloader` (or use the clone vendor's usrp_b210_fpga.bin)",
-        ),
+    // The FPGA image UHD loads into a B210 on connect.
+    if boards.iter().any(uhd::Board::is_clone) {
+        let fix = format!(
+            "copy the board maker's image to {} (not uhd_images_downloader: the stock image hangs this board)",
+            uhd::IMAGE_PATH
+        );
+        match uhd::configured_image() {
+            Some(p) if uhd::is_clone_image(&p).unwrap_or(false) => {
+                r.line(State::Ok, "B210 clone FPGA image", &p.display().to_string())
+            }
+            Some(p) => r.line(
+                State::Missing,
+                "B210 clone FPGA image",
+                &format!("{} is not for this board; {fix}", p.display()),
+            ),
+            None => r.line(State::Missing, "B210 clone FPGA image", &fix),
+        }
+    } else {
+        match Some(Path::new("/usr/share/uhd/images/usrp_b210_fpga.bin")).filter(|p| p.is_file()) {
+            Some(p) => r.line(State::Ok, "B210 FPGA image", &p.display().to_string()),
+            None => r.line(
+                State::Optional,
+                "B210 FPGA image",
+                "genuine B210: run `uhd_images_downloader`; a clone needs its maker's image instead",
+            ),
+        }
     }
 
     println!();

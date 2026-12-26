@@ -38,7 +38,7 @@ text field · `Esc` back · `s` stop a running capture · `q` / `Ctrl-C` quit.
 
 ## What it does
 
-- **Scans** a band: a power sweep (RTL-SDR/HackRF) or `grgsm_scanner` (UHD) finds the channels
+- **Scans** a band: a power sweep (RTL-SDR, HackRF or USRP) finds the channels
   that carry a cell, then each is decoded briefly and only real cells are reported.
 - **Captures** broadcast/control channels, chosen by `--freq`, `--arfcn`, PLMN, or the scan.
 - **Writes pcapng** itself, with rotation by time and size and a cap on the directory size.
@@ -86,8 +86,8 @@ wireshark cellcap-gsm-*.pcapng           # open the result
 - An SDR that gr-osmosdr supports: RTL-SDR (tested, Nooelec v5), HackRF, or a UHD/USRP such as
   a B210 or B210 clone.
 - `gr-gsm` (`grgsm_livemon_headless`; plus `grgsm_capture`/`grgsm_decode` for `decode`).
-- For scanning on RTL/HackRF: `rtl_power` (`rtl-sdr`) or `hackrf_sweep` (`hackrf`). UHD devices
-  are scanned with `grgsm_scanner` instead.
+- For scanning: `rtl_power` (`rtl-sdr`), `hackrf_sweep` (`hackrf`) or, for a USRP, `uhd_rx_cfile`
+  (`gnuradio`).
 - For `lte`: a B210-class SDR, UHD, and the LTESniffer binary (see [LTE](#capture-lte-cellcap-lte)).
 - For the SIM tools: a serial GSM modem with the SIM (e.g. `/dev/ttyUSB0`).
 - Rust 1.80+ to build.
@@ -120,7 +120,7 @@ sudo systemctl enable --now cellcap
 cellcap scan                                    # GSM900 on rtl=0
 cellcap scan --band GSM900 --band DCS1800       # several bands
 cellcap scan --device hackrf=0
-cellcap scan --device uhd                        # uses grgsm_scanner
+cellcap scan --device uhd
 ```
 
 ```
@@ -356,11 +356,29 @@ ciphering** and **forced IMSI identification** on a commercial network.
 A USRP (or UHD-compatible B210 clone) works like any other device — pass `--device uhd`:
 
 ```bash
-cellcap scan --device uhd            # grgsm_scanner (UHD has no power-sweep tool)
+cellcap scan --device uhd
 cellcap run  --device uhd --arfcn 11
 ```
 
-`run --freq`/`--arfcn` and `decode` pass `--device` straight to gr-gsm, so they work on any
+**Kintex-7 B210 clones** (EEPROM name `Custom_SDR_B210`) need their maker's FPGA image. The stock
+Ettus image is for a Spartan-6 and leaves these boards unusable until they are unplugged, so do not
+run `uhd_images_downloader` for them. Give cellcap the maker's file once, in either way:
+
+```bash
+install -D -m 0644 usrp_b210_fpga.bin /usr/local/share/cellcap/usrp_b210_fpga.bin
+export CELLCAP_UHD_FPGA=/path/to/usrp_b210_fpga.bin
+```
+
+cellcap then identifies the board, adds the image to the UHD arguments, and refuses one built for a
+different FPGA. This applies to `cellcap lte` too. `cellcap check` shows which image is in use.
+
+GSM uses the first receive input; add `subdev=A:B` for the second
+(`--device uhd,subdev=A:B`). GSM works over USB 2, but LTE needs a USB 3 port and cable.
+
+On a **HackRF**, `--gain 14` or more switches on its front-end amplifier and lower values leave it
+off. If a strong cell does not decode, try `--gain 0`: a damaged amplifier weakens the signal.
+
+`run --freq`/`--arfcn` and `decode` pass `--device` to gr-gsm, so they work on any
 gr-osmosdr device. A B210's wider bandwidth also makes it the base for LTE capture.
 
 ---
@@ -430,7 +448,8 @@ storing radio traffic differ by country — see the **Disclaimer** below.
 
 - GSM is fully native; LTE is via LTESniffer; 3G/5G as described above.
 - An RTL-SDR with an R820T tuner cannot reach the 1800 MHz band; a HackRF or UHD/B210 can.
-- The GSM scan needs `rtl_power`/`hackrf_sweep` (RTL/HackRF) or `grgsm_scanner` (UHD).
+- The GSM scan needs `rtl_power` (RTL-SDR), `hackrf_sweep` (HackRF) or `uhd_rx_cfile` (USRP, part
+  of GNU Radio). Other devices are scanned with `grgsm_scanner`.
 - **No GPRS/PDTCH decode**; **frequency-hopping** traffic channels are not dehopped.
 - `decode` relies on the generated `cellcap-decode` (the packaged `grgsm_decode` is broken against
   current GNU Radio).

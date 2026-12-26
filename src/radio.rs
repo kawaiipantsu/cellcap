@@ -43,6 +43,7 @@ pub struct Cipher {
 pub enum Kind {
     RtlSdr,
     HackRf,
+    Uhd,
     Other,
 }
 
@@ -129,6 +130,8 @@ impl Radio {
             Kind::RtlSdr
         } else if d.starts_with("hackrf") {
             Kind::HackRf
+        } else if d.starts_with("uhd") {
+            Kind::Uhd
         } else {
             Kind::Other
         }
@@ -282,13 +285,13 @@ impl Radio {
     }
 
     /// True if this device has a power-sweep tool cellcap can drive for its own
-    /// scan. Other devices (UHD, SoapySDR) are scanned with grgsm_scanner.
+    /// scan. Other devices (SoapySDR, ...) are scanned with grgsm_scanner.
     pub fn can_sweep(&self) -> bool {
-        matches!(self.kind(), Kind::RtlSdr | Kind::HackRf)
+        matches!(self.kind(), Kind::RtlSdr | Kind::HackRf | Kind::Uhd)
     }
 
     /// Scan a whole band for cells with grgsm_scanner. This works over any
-    /// gr-osmosdr device, including UHD, where there is no power-sweep tool.
+    /// gr-osmosdr device. It hangs on UHD devices, which are swept instead.
     /// grgsm_scanner does the sweep, decode and cell identification itself.
     pub fn scan_cells(&self, band_name: &str, samp_rate: u64) -> Result<Vec<ScannedCell>> {
         let out = std::env::temp_dir().join(format!("cellcap-scan-{}.txt", std::process::id()));
@@ -339,6 +342,9 @@ impl Radio {
 
     /// Measure power across a frequency range with the SDR's own sweep tool.
     pub fn sweep(&self, low_hz: u64, high_hz: u64) -> Result<Vec<Power>> {
+        if self.kind() == Kind::Uhd {
+            return self.sweep_uhd(low_hz, high_hz);
+        }
         let out = std::env::temp_dir().join(format!("cellcap-sweep-{}.csv", std::process::id()));
         let mut c = match self.kind() {
             Kind::RtlSdr => {
@@ -367,8 +373,9 @@ impl Radio {
                     .arg(&out);
                 c
             }
+            Kind::Uhd => unreachable!("handled above"),
             Kind::Other => bail!(
-                "scanning needs an RTL-SDR (--device rtl=0) or a HackRF (--device hackrf=0); give --freq or --arfcn for '{}'",
+                "scanning needs an RTL-SDR (rtl=0), a HackRF (hackrf=0) or a USRP (uhd); give --freq or --arfcn for '{}'",
                 self.device
             ),
         };
@@ -404,6 +411,139 @@ impl Radio {
         }
         Ok(power)
     }
+}
+
+/// Sample rate of a USRP sweep, and the part of it clear of filter roll-off.
+const UHD_RATE: u64 = 20_000_000;
+const UHD_USABLE: u64 = 16_000_000;
+
+impl Radio {
+    /// Sweep with a USRP: wide captures side by side, turned into power per bin.
+    fn sweep_uhd(&self, low_hz: u64, high_hz: u64) -> Result<Vec<Power>> {
+        let out = std::env::temp_dir().join(format!("cellcap-sweep-{}.cfile", std::process::id()));
+        let mut power = Vec::new();
+        let mut low = low_hz;
+        while low < high_hz && !crate::stopping() {
+            let centre = low + UHD_USABLE / 2;
+            let result = self
+                .record_uhd(centre, UHD_RATE, UHD_RATE / 10, &out)
+                .and_then(|()| std::fs::read(&out).context("reading the sweep capture"));
+            let _ = std::fs::remove_file(&out);
+            let half = UHD_USABLE as f64 / 2.0;
+            power.extend(
+                spectrum(&result?, centre as f64, UHD_RATE as f64)
+                    .into_iter()
+                    .filter(|(f, _)| (f - centre as f64).abs() <= half && *f <= high_hz as f64),
+            );
+            low += UHD_USABLE;
+        }
+        if power.is_empty() {
+            bail!("the USRP sweep produced no measurements; is it attached and free? Re-run with --verbose-radio");
+        }
+        Ok(power)
+    }
+
+    /// Record `samples` complex floats from a USRP to a file.
+    fn record_uhd(&self, hz: u64, rate: u64, samples: u64, out: &Path) -> Result<()> {
+        let (subdev, args): (Vec<&str>, Vec<&str>) = self
+            .device
+            .split(',')
+            .filter(|p| *p != "uhd" && !p.starts_with("uhd="))
+            .partition(|p| p.starts_with("subdev="));
+        let mut c = Command::new("uhd_rx_cfile");
+        c.arg("-a").arg(args.join(","));
+        if let Some(s) = subdev.first().and_then(|s| s.split_once('=')) {
+            c.arg("--spec").arg(s.1);
+        }
+        c.arg("-f")
+            .arg(hz.to_string())
+            .arg("-r")
+            .arg(rate.to_string())
+            .arg("-g")
+            .arg(self.gain.to_string())
+            .arg("-N")
+            .arg(samples.to_string())
+            .arg(out)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(if self.verbose {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            });
+        die_with_parent(&mut c);
+        let mut child = c
+            .spawn()
+            .context("starting uhd_rx_cfile (Debian: apt install gnuradio)")?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(s) = child.try_wait()? {
+                if !s.success() {
+                    bail!("uhd_rx_cfile failed ({s}); is the USRP attached and free? Re-run with --verbose-radio");
+                }
+                return Ok(());
+            }
+            if Instant::now() > deadline || crate::stopping() {
+                stop(&mut child);
+                bail!("uhd_rx_cfile did not finish");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Average power per frequency bin of raw complex float samples, in dB. The bins
+/// at the tuned frequency are left out: they hold the receiver's own DC offset.
+fn spectrum(raw: &[u8], centre_hz: f64, rate: f64) -> Vec<Power> {
+    use rustfft::{num_complex::Complex32, FftPlanner};
+    const N: usize = 1024;
+    let samples: Vec<Complex32> = raw
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|b| {
+            Complex32::new(
+                f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                f32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            )
+        })
+        .collect();
+    let window: Vec<f32> = (0..N)
+        .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N as f32).cos())
+        .collect();
+    let fft = FftPlanner::new().plan_fft_forward(N);
+    let mut sum = vec![0f64; N];
+    let mut blocks = 0u32;
+    for block in samples.as_chunks::<N>().0 {
+        let mut x: Vec<Complex32> = block.iter().zip(&window).map(|(s, w)| s * w).collect();
+        fft.process(&mut x);
+        for (acc, v) in sum.iter_mut().zip(&x) {
+            *acc += v.norm_sqr() as f64;
+        }
+        blocks += 1;
+    }
+    if blocks == 0 {
+        return Vec::new();
+    }
+    let scale = blocks as f64 * (N * N) as f64;
+    (0..N)
+        .map(|i| (i + N / 2) % N)
+        .map(|i| {
+            let bin = if i < N / 2 {
+                i as f64
+            } else {
+                i as f64 - N as f64
+            };
+            (bin, sum[i])
+        })
+        .filter(|(bin, p)| bin.abs() > 1.0 && *p > 0.0)
+        .map(|(bin, p)| {
+            (
+                centre_hz + bin * rate / N as f64,
+                10.0 * (p / scale).log10(),
+            )
+        })
+        .collect()
 }
 
 /// Parse `rtl_power` / `hackrf_sweep` CSV: date, time, low Hz, high Hz, bin
@@ -492,11 +632,17 @@ fn die_with_parent(c: &mut Command) {
 
 /// Stop a child: ask politely, then insist.
 pub fn stop(child: &mut Child) {
+    stop_with(child, libc::SIGTERM, Duration::from_secs(3));
+}
+
+/// Stop a child with the signal it listens for, and kill it if it is still
+/// running after `grace`.
+pub fn stop_with(child: &mut Child, signal: libc::c_int, grace: Duration) {
     // SAFETY: the pid belongs to a child we have not yet reaped.
     unsafe {
-        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+        libc::kill(child.id() as libc::pid_t, signal);
     }
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + grace;
     while Instant::now() < deadline {
         if matches!(child.try_wait(), Ok(Some(_))) {
             return;
@@ -544,7 +690,27 @@ mod tests {
     }
 
     #[test]
-    fn can_sweep_only_for_rtl_and_hackrf() {
+    fn spectrum_finds_a_tone() {
+        let rate = 20e6;
+        let tone = 3e6;
+        let raw: Vec<u8> = (0..20_480)
+            .flat_map(|i| {
+                let p = std::f64::consts::TAU * tone * i as f64 / rate;
+                [(p.cos() * 0.1) as f32, (p.sin() * 0.1) as f32]
+            })
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let s = spectrum(&raw, 940e6, rate);
+        let peak = s.iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+        assert!((peak.0 - 943e6).abs() < 20e3, "{peak:?}");
+        assert!(s.windows(2).all(|w| w[0].0 < w[1].0));
+        // The bins at the tuned frequency are left out.
+        assert!(s.iter().all(|(f, _)| (f - 940e6).abs() > 20e3));
+        assert!(spectrum(&[], 940e6, rate).is_empty());
+    }
+
+    #[test]
+    fn can_sweep_with_a_sweep_path() {
         let r = |d: &str| Radio {
             device: d.into(),
             gain: 40.0,
@@ -554,7 +720,7 @@ mod tests {
         };
         assert!(r("rtl=0").can_sweep());
         assert!(r("hackrf=0").can_sweep());
-        assert!(!r("uhd").can_sweep());
+        assert!(r("uhd").can_sweep());
         assert!(!r("soapy=0").can_sweep());
     }
 
@@ -571,7 +737,9 @@ mod tests {
         assert_eq!(r("rtl=1").index(), Some("1"));
         assert_eq!(r("hackrf=0").kind(), Kind::HackRf);
         assert_eq!(r("rtl=00001002").index(), Some("00001002"));
-        assert_eq!(r("uhd").kind(), Kind::Other);
+        assert_eq!(r("uhd").kind(), Kind::Uhd);
+        assert_eq!(r("uhd,type=b200").kind(), Kind::Uhd);
+        assert_eq!(r("soapy=0").kind(), Kind::Other);
         assert_eq!(r("uhd").index(), None);
     }
 }

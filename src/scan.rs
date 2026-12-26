@@ -102,8 +102,8 @@ pub fn probe(
     Ok((frames, cell))
 }
 
-/// Scan the bands for cells. Devices with a power-sweep tool (RTL-SDR, HackRF)
-/// use cellcap's own sweep-then-probe; others (UHD, SoapySDR) are scanned with
+/// Scan the bands for cells. RTL-SDR, HackRF and USRP devices use cellcap's own
+/// sweep-then-probe; others (SoapySDR) are scanned with
 /// grgsm_scanner, which does the whole job itself.
 /// `on_found` is called with each channel as soon as it has been probed, so a
 /// caller (the TUI) can show cells appearing while the scan is still running.
