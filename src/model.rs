@@ -75,8 +75,6 @@ pub enum Tech {
     #[default]
     Gsm,
     Lte,
-    /// Constructed by the experimental 5G source (added after the GSM+LTE core).
-    #[allow(dead_code)]
     Nr,
     /// Reserved for a 3G survey list; 3G cannot be decoded live.
     #[allow(dead_code)]

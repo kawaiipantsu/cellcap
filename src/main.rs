@@ -19,6 +19,7 @@ mod inspect;
 mod live;
 mod lte;
 mod model;
+mod nr;
 mod pcapng;
 mod radio;
 mod scan;
@@ -1099,12 +1100,14 @@ fn monitor_command(
     if gsm.is_empty() && lte.is_empty() && nr.is_empty() {
         bail!("give at least one source to watch: --gsm, --lte or --nr");
     }
-    if !nr.is_empty() {
-        bail!("experimental live 5G (--nr) is not available in this build yet");
-    }
 
     // One SDR cannot do two things at once.
-    let devices: Vec<&str> = gsm.iter().chain(&lte).map(|s| s.device.as_str()).collect();
+    let devices: Vec<&str> = gsm
+        .iter()
+        .chain(&lte)
+        .chain(&nr)
+        .map(|s| s.device.as_str())
+        .collect();
     for i in 0..devices.len() {
         for j in i + 1..devices.len() {
             if devices[i] == devices[j] {
@@ -1157,18 +1160,42 @@ fn monitor_command(
         });
     }
 
-    // Distinct names for every source, GSM then LTE.
+    // Experimental 5G carriers.
+    let mut nr_mons: Vec<nr::Monitor> = Vec::new();
+    for spec in &nr {
+        let Some(&freq_hz) = spec.targets.first() else {
+            bail!(
+                "5G source '{}' needs the SSB frequency, e.g. \"{} freq=3420.48M\"",
+                spec.device,
+                spec.device
+            );
+        };
+        let rf_args = if radio::kind_of(&spec.device) == radio::Kind::Uhd {
+            uhd::rf_args("num_recv_frames=512")?
+        } else {
+            String::new()
+        };
+        nr_mons.push(nr::Monitor {
+            freq_hz,
+            rf_args,
+            work_dir: output_dir.clone(),
+        });
+    }
+
+    // Distinct names for every source, GSM then LTE then 5G.
     let kinds: Vec<(Option<String>, radio::Kind)> = gsm
         .iter()
         .zip(&gsm_ready)
         .map(|(s, r)| (s.name.clone(), r.kind()))
         .chain(
             lte.iter()
+                .chain(&nr)
                 .map(|s| (s.name.clone(), radio::kind_of(&s.device))),
         )
         .collect();
     let names = station_names(&kinds);
-    let (gsm_names, lte_names) = names.split_at(gsm.len());
+    let (gsm_names, rest_names) = names.split_at(gsm.len());
+    let (lte_names, nr_names) = rest_names.split_at(lte.len());
 
     // GSM stations (as `run` builds them, with monitor defaults).
     let mut stations: Vec<Station> = Vec::new();
@@ -1196,7 +1223,7 @@ fn monitor_command(
         });
     }
 
-    // The shared model lists every source, GSM then LTE.
+    // The shared model lists every source, GSM then LTE then 5G.
     let model_radios: Vec<(String, String)> = stations
         .iter()
         .map(|s| (s.name.clone(), s.radio.label()))
@@ -1204,6 +1231,7 @@ fn monitor_command(
             lte_names
                 .iter()
                 .zip(&lte)
+                .chain(nr_names.iter().zip(&nr))
                 .map(|(n, s)| (n.clone(), s.device.clone())),
         )
         .collect();
@@ -1234,7 +1262,7 @@ fn monitor_command(
         Some(pcapng::Writer::new(&output_dir, limits, interfaces)?)
     };
 
-    let several = stations.len() + lte_mons.len() > 1;
+    let several = stations.len() + lte_mons.len() + nr_mons.len() > 1;
     let prefix = |name: &str| {
         if several {
             format!("{name}: ")
@@ -1244,33 +1272,41 @@ fn monitor_command(
     };
     let gsm_prefixes: Vec<String> = gsm_names.iter().map(|n| prefix(n)).collect();
     let lte_prefixes: Vec<String> = lte_names.iter().map(|n| prefix(n)).collect();
+    let nr_prefixes: Vec<String> = nr_names.iter().map(|n| prefix(n)).collect();
     let lte_named: Vec<(String, lte::Monitor)> = lte_names.iter().cloned().zip(lte_mons).collect();
+    let nr_named: Vec<(String, nr::Monitor)> = nr_names.iter().cloned().zip(nr_mons).collect();
 
     run_monitor(
         stations,
         lte_named,
+        nr_named,
         writer,
         model,
         gsm_prefixes,
         lte_prefixes,
+        nr_prefixes,
     )
 }
 
 /// Run the GSM and LTE sources on worker threads and the dashboard on this one.
 /// Like [`run_tui`] but for a mix of technologies; a source that fails is
 /// reported in the log and the others carry on.
+#[allow(clippy::too_many_arguments)]
 fn run_monitor(
     gsm: Vec<Station>,
     lte: Vec<(String, lte::Monitor)>,
+    nr: Vec<(String, nr::Monitor)>,
     writer: Option<pcapng::Writer>,
     model: Arc<model::Model>,
     gsm_prefixes: Vec<String>,
     lte_prefixes: Vec<String>,
+    nr_prefixes: Vec<String>,
 ) -> Result<()> {
     let _stderr = tui::capture_stderr(model.clone());
     let finished = Arc::new(AtomicBool::new(false));
     let (done, feed) = (finished.clone(), model.clone());
     let base = gsm.len();
+    let nr_base = gsm.len() + lte.len();
     let worker = std::thread::Builder::new()
         .name("monitor".into())
         .spawn(move || {
@@ -1294,6 +1330,16 @@ fn run_monitor(
                     let pfx = lte_prefixes[j].clone();
                     scope.spawn(move || {
                         if let Err(e) = lte::monitor(mon, m, idx, &pfx) {
+                            eprintln!("warning: {name}: {e:#}; the other sources continue");
+                        }
+                    });
+                }
+                for (j, (name, mon)) in nr.iter().enumerate() {
+                    let idx = nr_base + j;
+                    let m = feed.clone();
+                    let pfx = nr_prefixes[j].clone();
+                    scope.spawn(move || {
+                        if let Err(e) = nr::monitor(mon, m, idx, &pfx) {
                             eprintln!("warning: {name}: {e:#}; the other sources continue");
                         }
                     });

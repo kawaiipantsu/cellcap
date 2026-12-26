@@ -321,7 +321,21 @@ cellcap monitor --gsm "hackrf=0 cells=2" --lte "uhd freq=806M" --output-dir .
   pcap (see [Capture LTE](#capture-lte--cellcap-lte) for reading it in Wireshark).
 
 LTE cells appear in the feed and on the **Radios** tab, not the GSM-shaped **Cells** tab.
-Experimental live 5G (`--nr`) is being added; 3G cannot be decoded live (use `survey`).
+
+**Experimental 5G (`--nr`).** A 5G carrier, by its synchronisation-block frequency:
+
+```bash
+cellcap monitor --gsm "hackrf=0 arfcn=7,11" --nr "uhd freq=3420.48M"   # a 5G cell too
+```
+
+cellcap drives [5GSniffer](https://github.com/spritelab/5GSniffer) to sync to the SSB and decode the
+**MIB** — the cell identity, the system frame number and the subcarrier spacing — so you see a 5G
+cell is on air and its frame counter advance. It does **not** recover 5G user traffic: blind PDCCH
+decoding needs the cell's CORESET configuration, which 5G carries in UE-specific RRC (obtained from a
+handset's diagnostic interface), not in anything broadcast. cellcap reports the MIB and says so.
+3G cannot be decoded live at all (no passive WCDMA sniffer exists) — use `survey` to list 3G cells.
+
+<p align="center"><img src="docs/img/ui-monitor-5g.png" alt="experimental live 5G: the MIB in the feed" width="860"></p>
 
 <p align="center"><img src="docs/img/ui-monitor.png" alt="GSM and LTE monitored together" width="860"></p>
 

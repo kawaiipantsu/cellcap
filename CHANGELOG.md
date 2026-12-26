@@ -2,6 +2,20 @@
 
 All notable changes to cellcap. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.10.0] — 2026-12-26
+
+### Added
+- **Experimental live 5G** in `cellcap monitor --nr "uhd freq=3420.48M"`. cellcap drives 5GSniffer to
+  sync to the SSB and decode the **MIB** — cell identity, system frame number, subcarrier spacing —
+  and shows it in the shared dashboard, tagged `5g`, alongside GSM and LTE. New module `src/nr.rs`.
+- `cellcap check` reports whether 5GSniffer is present.
+
+### Notes
+- 5G is honestly scoped: **MIB only**. Recovering 5G user traffic (PDCCH/DCI) needs the cell's CORESET
+  configuration, which is carried in UE-specific RRC (from a handset's diagnostic interface), not in
+  anything broadcast — out of reach for a passive receiver. 3G cannot be decoded live at all.
+- Tested on air: a HackRF on GSM and a B210 clone on 5G n78 (cell 360, 30 kHz, SFN advancing) at once.
+
 ## [1.9.0] — 2026-12-26
 
 ### Added

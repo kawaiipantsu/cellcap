@@ -225,13 +225,23 @@ pub fn run() -> Result<()> {
         ),
     }
 
-    r.heading("Optional: LTE (4G) capture (lte)");
+    r.heading("Optional: LTE (4G) capture (lte, monitor)");
     match crate::lte::find_sniffer() {
         Ok(p) => r.line(State::Ok, crate::lte::SNIFFER, &p.display().to_string()),
         Err(_) => r.line(
             State::Optional,
             crate::lte::SNIFFER,
             "not built — run /srv/sdr-tools/build-ltesniffer.sh (needs a B210-class SDR to run)",
+        ),
+    }
+
+    r.heading("Optional: experimental 5G (NR) monitor (monitor --nr)");
+    match crate::nr::find() {
+        Ok(p) => r.line(State::Ok, crate::nr::SNIFFER, &p.display().to_string()),
+        Err(_) => r.line(
+            State::Optional,
+            crate::nr::SNIFFER,
+            "not built — run tools/build-5gsniffer.sh (SSB sync + MIB only; UE traffic is not decoded)",
         ),
     }
     // The FPGA image UHD loads into a B210 on connect.
