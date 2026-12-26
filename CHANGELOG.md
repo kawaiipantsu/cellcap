@@ -2,6 +2,19 @@
 
 All notable changes to cellcap. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.7.0] — 2026-12-26
+
+### Added
+- **`cellcap survey`** — lists the 3G, 4G and 5G cells on air with band, frequency, channel number and
+  physical cell id, from their synchronisation signals. Covers the European bands from 700 MHz to
+  3.8 GHz in about 30 seconds with a USRP; also runs on a HackRF. `--antennas 2` combines both inputs
+  of a B210. New module `src/survey.rs`.
+- The survey measures the SDR's clock error against the cells. On a HackRF, which can be too far off
+  to see any cell, it does so first and allows for it.
+- `cellcap check` reports whether the survey can use a USRP.
+
+The 3G search has only been tested on synthetic signals.
+
 ## [1.6.0] — 2026-12-26
 
 ### Added

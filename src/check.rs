@@ -215,6 +215,16 @@ pub fn run() -> Result<()> {
         );
     }
 
+    r.heading("Optional: 3G/4G/5G survey (survey)");
+    match probe("python3", &["-c", "import numpy, uhd"], 20) {
+        Some((_, true)) => r.line(State::Ok, "python3 uhd + numpy", "importable"),
+        _ => r.line(
+            State::Optional,
+            "python3 uhd + numpy",
+            "for a USRP: apt install python3-uhd python3-numpy (a HackRF needs neither)",
+        ),
+    }
+
     r.heading("Optional: LTE (4G) capture (lte)");
     match crate::lte::find_sniffer() {
         Ok(p) => r.line(State::Ok, crate::lte::SNIFFER, &p.display().to_string()),

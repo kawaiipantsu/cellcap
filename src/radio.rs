@@ -132,18 +132,29 @@ fn parse_scanner_line(line: &str) -> Option<ScannedCell> {
     })
 }
 
+/// The sort of SDR that gr-osmosdr device arguments name.
+pub fn kind_of(device: &str) -> Kind {
+    let d = device.to_ascii_lowercase();
+    if d.starts_with("rtl") {
+        Kind::RtlSdr
+    } else if d.starts_with("hackrf") {
+        Kind::HackRf
+    } else if d.starts_with("uhd") {
+        Kind::Uhd
+    } else {
+        Kind::Other
+    }
+}
+
+/// The serial number in `hackrf=SERIAL`, as opposed to an index.
+pub fn hackrf_serial(device: &str) -> Option<&str> {
+    let (_, v) = device.split(',').next()?.split_once('=')?;
+    (v.len() >= 8 && v.chars().all(|c| c.is_ascii_hexdigit())).then_some(v)
+}
+
 impl Radio {
     pub fn kind(&self) -> Kind {
-        let d = self.device.to_ascii_lowercase();
-        if d.starts_with("rtl") {
-            Kind::RtlSdr
-        } else if d.starts_with("hackrf") {
-            Kind::HackRf
-        } else if d.starts_with("uhd") {
-            Kind::Uhd
-        } else {
-            Kind::Other
-        }
+        kind_of(&self.device)
     }
 
     /// Index after `rtl=` / `hackrf=`, when the device is given that way.
@@ -744,7 +755,7 @@ pub fn find_decoder() -> Result<PathBuf> {
 
 /// Make a child receive SIGTERM if this process dies, so a crash never
 /// leaves a decoder holding the SDR.
-fn die_with_parent(c: &mut Command) {
+pub fn die_with_parent(c: &mut Command) {
     // SAFETY: prctl is async-signal-safe and touches only the child.
     unsafe {
         c.pre_exec(|| {

@@ -24,6 +24,7 @@ mod radio;
 mod scan;
 mod simaudit;
 mod spec;
+mod survey;
 mod tui;
 mod uhd;
 mod ui;
@@ -93,6 +94,30 @@ enum Command {
         radio: RadioArgs,
         #[command(flatten)]
         scan: ScanArgs,
+    },
+    /// List the 3G, 4G and 5G cells on air by their synchronisation signals (USRP or HackRF)
+    Survey {
+        /// The SDR: uhd or hackrf=0
+        #[arg(long, default_value = "uhd", value_name = "ARGS")]
+        device: String,
+        /// Band to search, e.g. 78 or n78; repeat or separate with commas [default: those used in Europe]
+        #[arg(long = "band", value_name = "BAND", value_delimiter = ',', value_parser = survey::parse_band)]
+        bands: Vec<u16>,
+        /// Only this technology; repeat or separate with commas [default: all]
+        #[arg(long = "tech", value_name = "TECH", value_delimiter = ',', value_enum)]
+        techs: Vec<survey::Tech>,
+        /// Receive inputs: 2 combines both antennas of a B210
+        #[arg(long, default_value_t = 1, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=2))]
+        antennas: u8,
+        /// Fixed gain in dB [default: set for each part of the band]
+        #[arg(long, value_name = "DB")]
+        gain: Option<f64>,
+        /// Frequency error of the SDR in parts per million [default: measured on a HackRF, else 0]
+        #[arg(long, value_name = "PPM", allow_negative_numbers = true)]
+        ppm: Option<i32>,
+        /// Show the output of the recording tools
+        #[arg(long)]
+        verbose_radio: bool,
     },
     /// Summarise one or more capture files, like `tshark -z` (no radio needed)
     Inspect {
@@ -563,6 +588,35 @@ fn main() -> Result<()> {
                 bail!("nothing found: no channel stands out in the scanned band(s)");
             }
             print!("{}", scan::table(&found));
+        }
+        Command::Survey {
+            device,
+            bands,
+            techs,
+            antennas,
+            gain,
+            ppm,
+            verbose_radio,
+        } => {
+            let job = survey::Job {
+                device,
+                bands: if bands.is_empty() {
+                    survey::EUROPE.to_vec()
+                } else {
+                    bands
+                },
+                techs: if techs.is_empty() {
+                    vec![survey::Tech::Umts, survey::Tech::Lte, survey::Tech::Nr]
+                } else {
+                    techs
+                },
+                gain,
+                ppm,
+                antennas,
+                verbose: verbose_radio,
+            };
+            let found = survey::run(&job)?;
+            print!("{}", survey::table(&found, &job.techs));
         }
         Command::Inspect { files } => {
             for (i, file) in files.iter().enumerate() {

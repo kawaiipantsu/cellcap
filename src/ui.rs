@@ -134,6 +134,16 @@ fn actions() -> Vec<Action> {
             ],
         },
         Action {
+            cmd: "survey", title: "Survey 3G/4G/5G", blurb: "List the 3G, 4G and 5G cells on air.",
+            baked: vec![], note: "needs a USRP or a HackRF",
+            fields: vec![
+                dev("uhd"),
+                Field::text("--band", "Bands", "", "e.g. 7,20,78; blank = those used in Europe"),
+                Field::text("--tech", "Technology", "", "3g, 4g or 5g; blank = all"),
+                Field::choice("--antennas", "Antennas", vec!["1", "2"], "2 = both inputs of a B210"),
+            ],
+        },
+        Action {
             cmd: "lte", title: "Capture (LTE 4G)", blurb: "Downlink → MAC-LTE pcap (drives LTESniffer).",
             baked: vec!["--verbose"], note: "needs root (SDR + real-time) and a B210-class SDR",
             fields: vec![

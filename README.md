@@ -45,6 +45,7 @@ text field · `Esc` back · `s` stop a running capture · `q` / `Ctrl-C` quit.
 - **Supervises the radio**: the decoder is restarted when it exits or goes quiet.
 - **Shows a live dashboard** (`run -i`): the message feed, cells seen, capture files and a log.
 - **Decodes dedicated channels** (`decode`): SDCCH/TCH, with optional A5 decryption given the key.
+- **Surveys 3G, 4G and 5G** (`survey`): lists the cells on air by their synchronisation signals.
 - **Captures LTE** (`lte`): the 4G downlink into a MAC-LTE pcap for Wireshark.
 - **Reads the SIM** (`extract-kc`, `sim-info`, `audit-sim`) over a serial modem or PC/SC.
 - **Reads a capture back** (`inspect`) and **checks the host** (`check`) — no SDR needed.
@@ -60,6 +61,7 @@ The GSM demodulation is done by [gr-gsm](https://github.com/ptrkrysik/gr-gsm) an
 | `cellcap check` | Preflight checklist: required tools and an SDR, with ✓/✗ per item. |
 | `cellcap scan` | Find GSM cells and print a table. |
 | `cellcap run` | Capture GSM broadcast/control channels to pcapng (the service runs this). |
+| `cellcap survey` | List the 3G, 4G and 5G cells on air (USRP or HackRF). |
 | `cellcap lte` | Capture the LTE (4G) downlink to a Wireshark MAC-LTE pcap. |
 | `cellcap decode` | Decode a dedicated/ciphered channel (SDCCH, TCH) from the SDR or a recording. |
 | `cellcap inspect FILE…` | Summarise a capture file, like `tshark -z`. |
@@ -217,6 +219,41 @@ cellcap sends the **raw GSMTAP datagrams**; set up the receiving Wireshark one o
 `--gsmtap-udp` works alongside `-i` (watch the local dashboard while mirroring) or `--stream`,
 and respects `--drop-paging` (dropped frames are not mirrored). Remember the frames cross the
 network in the clear — only mirror to a host and network you control, and see the **Disclaimer**.
+
+### Survey 3G, 4G and 5G — `cellcap survey`
+
+Lists every cell it can hear: technology, band, frequency, channel number and the cell's number on
+the air (physical cell id, or scrambling code for 3G). Needs the bandwidth of a USRP or a HackRF.
+
+```bash
+cellcap survey                                  # European bands, 700 MHz to 3.8 GHz: ~30 s
+cellcap survey --antennas 2                     # both inputs of a B210: finds weaker cells
+cellcap survey --band 7,20 --tech 4g            # some bands, one technology
+cellcap survey --device hackrf=0
+```
+
+```
+4G (LTE): 2 cell(s)
+  BAND          MHz  CHANNEL   PCI  LEVEL dB  SNR dB  SCORE
+  B28       796.000     9590   358     -75.0      -2   19.7
+  B7       2645.000     3000   267     -98.8       0   25.9
+
+5G (NR): 1 cell(s)
+  BAND          MHz  CHANNEL   PCI  LEVEL dB  SNR dB  SCORE
+  n78      3420.480   628032   360    -112.2       7   29.6
+
+The SDR's clock is +0.9 ppm off the cells'.
+```
+
+- For 5G the frequency is that of the synchronisation block, which need not be the middle of the
+  carrier. **LEVEL** is relative, not dBm. **SCORE** is how far the cell stands out from noise.
+- Weak cells come and go: run it twice, or closer to a window. A cell in both runs is there.
+- It reads synchronisation signals only, so it cannot name the operator. Give an LTE frequency it
+  finds to `cellcap lte` to capture that cell.
+- The clock error is measured against the cells, which are exact. A HackRF is often 10 ppm off, so
+  there it is measured first and allowed for.
+- Many countries have closed 3G. The 3G search has only been tested on synthetic signals, as none
+  is on air where cellcap is developed.
 
 ### Capture LTE — `cellcap lte`
 
@@ -413,18 +450,19 @@ A radio is its device followed by settings: `name`, `gain`, `ppm`, `band`, `arfc
 
 ## Beyond GSM (LTE / 3G / 5G)
 
-cellcap's own decoder is **GSM (2G)**. For other radio technologies it orchestrates dedicated
-tools where that is realistic, and is honest where passive capture isn't:
+cellcap decodes messages from **GSM (2G)** itself. Beyond that:
 
-- **LTE (4G): supported** via `cellcap lte` → LTESniffer → MAC-LTE pcap (see above). Downlink,
-  single B210-class SDR.
-- **UMTS (3G): not supported — no passive path.** There is no open-source passive WCDMA downlink
-  sniffer, and LTE tools don't transfer (WCDMA is a different, CDMA air interface). A B210 can
-  survey/record 3G spectrum, but not decode the control plane. cellcap does not pretend otherwise.
-- **5G NR: research-grade, file-first.** [5GSniffer](https://github.com/spritelab/5GSniffer)
-  (Sprite Lab) is a 5G PDCCH blind decoder (DCI / active RNTIs) on srsRAN; it works best from a
-  recorded I/Q file and live B210 capture is limited to narrow (~10 MHz) FDD carriers. Not wired
-  into cellcap — run it directly against a recording.
+| | Find cells (`survey`) | Capture messages |
+| --- | --- | --- |
+| **LTE (4G)** | yes | `cellcap lte`, through LTESniffer: downlink, MAC-LTE pcap |
+| **5G NR** | yes | no |
+| **UMTS (3G)** | yes | no |
+
+- **5G:** [5GSniffer](https://github.com/spritelab/5GSniffer) (Sprite Lab) decodes the 5G downlink
+  control channel. It is research software that works best from a recorded I/Q file, and live B210
+  capture is limited to narrow (~10 MHz) FDD carriers. It is not wired into cellcap; run it directly
+  against a recording, on a frequency from `cellcap survey`.
+- **3G:** there is no open-source passive WCDMA downlink sniffer.
 
 ## The service
 
@@ -474,7 +512,8 @@ storing radio traffic differ by country — see the **Disclaimer** below.
 
 ## Limits
 
-- GSM is fully native; LTE is via LTESniffer; 3G/5G as described above.
+- Messages are decoded for GSM, and for LTE through LTESniffer; of 3G and 5G only the cells are
+  listed.
 - An RTL-SDR with an R820T tuner cannot reach the 1800 MHz band; a HackRF or UHD/B210 can.
 - The GSM scan needs `rtl_power` (RTL-SDR), `hackrf_sweep` (HackRF) or `uhd_rx_cfile` (USRP, part
   of GNU Radio). Other devices are scanned with `grgsm_scanner`.
