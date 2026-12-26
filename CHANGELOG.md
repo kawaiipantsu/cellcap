@@ -2,6 +2,23 @@
 
 All notable changes to cellcap. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.9.0] — 2026-12-26
+
+### Added
+- **`cellcap monitor`** — one live dashboard showing **GSM and LTE traffic at once**, each SDR on
+  its own technology (e.g. HackRF on GSM, USRP on an LTE carrier). The feed is merged and tagged by
+  technology (a `TECH` column) and radio; `/gsm` or `/lte` filters it. New module plumbing in
+  `src/lte.rs` (`monitor`) and `src/main.rs` (`monitor` command).
+- The LTE source drives LTESniffer and surfaces, live: the cell it locks onto (PCI, bandwidth), a
+  once-a-second count of active handsets, and the decoded control-plane messages (SIB with the
+  operator, paging, RRC) read back from the MAC-LTE pcap with `tshark`. Payload stays ciphered.
+- The dashboard feed is now technology-agnostic: it carries a technology tag, a free-form channel
+  and an optional signal, so GSM, LTE (and, next, 5G) share one view.
+
+### Notes
+- One SDR does one thing at a time, so GSM + LTE together need one SDR each. Experimental live 5G
+  (`--nr`) and a multi-technology cell list are being added next; 3G cannot be decoded live.
+
 ## [1.8.0] — 2026-12-26
 
 ### Added

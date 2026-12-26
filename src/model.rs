@@ -26,6 +26,16 @@ pub struct Counts {
     pub dropped: u64,
 }
 
+/// A technology-agnostic grouping of a message, for the counters and tiles.
+/// GSM "immediate assignment", LTE/5G "grant" and the like all map here.
+#[derive(Debug, Clone, Copy)]
+pub enum Cat {
+    SystemInfo,
+    Paging,
+    Assignment,
+    Other,
+}
+
 impl Counts {
     pub fn frames(&self) -> u64 {
         self.system_info + self.paging + self.assignments + self.other
@@ -40,12 +50,47 @@ impl Counts {
         self.dropped += other.dropped;
     }
 
+    pub fn note_cat(&mut self, cat: Cat) {
+        match cat {
+            Cat::SystemInfo => self.system_info += 1,
+            Cat::Paging => self.paging += 1,
+            Cat::Assignment => self.assignments += 1,
+            Cat::Other => self.other += 1,
+        }
+    }
+
     pub fn note(&mut self, kind: &Kind) {
-        match kind {
-            Kind::SystemInfo(_) => self.system_info += 1,
-            Kind::Paging => self.paging += 1,
-            Kind::ImmediateAssignment => self.assignments += 1,
-            Kind::Other => self.other += 1,
+        self.note_cat(match kind {
+            Kind::SystemInfo(_) => Cat::SystemInfo,
+            Kind::Paging => Cat::Paging,
+            Kind::ImmediateAssignment => Cat::Assignment,
+            Kind::Other => Cat::Other,
+        });
+    }
+}
+
+/// Radio-access technology a radio or a feed line belongs to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Tech {
+    #[default]
+    Gsm,
+    Lte,
+    /// Constructed by the experimental 5G source (added after the GSM+LTE core).
+    #[allow(dead_code)]
+    Nr,
+    /// Reserved for a 3G survey list; 3G cannot be decoded live.
+    #[allow(dead_code)]
+    Umts,
+}
+
+impl Tech {
+    /// The short tag shown in the feed's TECH column and the header.
+    pub fn label(self) -> &'static str {
+        match self {
+            Tech::Gsm => "gsm",
+            Tech::Umts => "3g",
+            Tech::Lte => "lte",
+            Tech::Nr => "5g",
         }
     }
 }
@@ -78,6 +123,8 @@ impl Phase {
 pub struct RadioState {
     pub name: String,
     pub device: String,
+    /// Which technology this radio is monitoring.
+    pub tech: Tech,
     pub phase: Phase,
     pub channel: String,
     pub counts: Counts,
@@ -97,16 +144,34 @@ pub struct LogLine {
     pub text: String,
 }
 
-/// One line of the decoded-message feed.
+/// One line of the decoded-message feed, from any technology.
 #[derive(Debug, Clone)]
 pub struct FeedLine {
     pub time: String,
     /// Index of the radio that received it.
     pub radio: usize,
-    pub arfcn: u16,
-    pub dbm: i8,
-    /// GSMTAP channel the frame came on (for the channel column).
-    pub chan: u8,
+    pub tech: Tech,
+    /// The identifier shown in the ID column: ARFCN (GSM), or PCI / channel for
+    /// the other technologies. Free text so each can show what suits it.
+    pub ident: String,
+    /// Signal level in dBm when the technology measures one, else None.
+    pub dbm: Option<i8>,
+    /// The logical channel the message came on: "CCCH", "PDCCH", "SIB1", …
+    pub channel: String,
+    pub tone: Tone,
+    pub label: String,
+    pub detail: String,
+}
+
+/// A decoded message from any source, ready to add to the feed. The LTE and 5G
+/// sources build these; GSM frames go through [`Model::frame`] instead.
+pub struct Event {
+    pub radio: usize,
+    pub tech: Tech,
+    pub ident: String,
+    pub dbm: Option<i8>,
+    pub channel: String,
+    pub cat: Cat,
     pub tone: Tone,
     pub label: String,
     pub detail: String,
@@ -258,14 +323,42 @@ impl Model {
         let feed = FeedLine {
             time: Self::now(),
             radio,
-            arfcn: header.arfcn,
-            dbm: header.signal_dbm,
-            chan: header.channel,
+            tech: Tech::Gsm,
+            ident: header.arfcn.to_string(),
+            dbm: Some(header.signal_dbm),
+            channel: crate::inspect::channel_name(header.channel),
             tone: line.tone,
             label: line.label,
             detail: line.detail,
         };
         g.feed.push_back(feed);
+        while g.feed.len() > FEED_CAP {
+            g.feed.pop_front();
+        }
+    }
+
+    /// Tell the dashboard which technology a radio monitors (default GSM).
+    pub fn set_tech(&self, radio: usize, tech: Tech) {
+        self.radio(radio, |r| r.tech = tech);
+    }
+
+    /// Add a decoded message from the LTE or 5G sources to the feed and counts.
+    pub fn event(&self, e: Event) {
+        let mut g = self.lock();
+        if let Some(r) = g.radios.get_mut(e.radio) {
+            r.counts.note_cat(e.cat);
+        }
+        g.feed.push_back(FeedLine {
+            time: Self::now(),
+            radio: e.radio,
+            tech: e.tech,
+            ident: e.ident,
+            dbm: e.dbm,
+            channel: e.channel,
+            tone: e.tone,
+            label: e.label,
+            detail: e.detail,
+        });
         while g.feed.len() > FEED_CAP {
             g.feed.pop_front();
         }

@@ -276,6 +276,29 @@ enum Command {
         #[arg(long, default_value = "/var/lib/cellcap/captures", value_name = "DIR")]
         output_dir: PathBuf,
     },
+    /// Watch GSM and LTE (and, experimentally, 5G) traffic together, live
+    Monitor {
+        /// A GSM radio: a device then settings, e.g. "hackrf=0 ppm=-10 arfcn=7,11"
+        /// or "uhd cells=4". Repeat for several. (See `run` for the settings.)
+        #[arg(long = "gsm", value_name = "SPEC", value_parser = spec::parse)]
+        gsm: Vec<spec::Spec>,
+        /// An LTE carrier: a device and a frequency, e.g. "uhd freq=2645M gain=60".
+        /// Repeat for several. Needs LTESniffer and, for the B210, root.
+        #[arg(long = "lte", value_name = "SPEC", value_parser = spec::parse)]
+        lte: Vec<spec::Spec>,
+        /// An experimental live 5G (NR) carrier: a device and the SSB frequency,
+        /// e.g. "uhd freq=3420.48M". Research-grade; may not lock on.
+        #[arg(long = "nr", value_name = "SPEC", value_parser = spec::parse)]
+        nr: Vec<spec::Spec>,
+        #[command(flatten)]
+        scan: ScanArgs,
+        /// Directory for the capture files
+        #[arg(long, default_value = "/var/lib/cellcap/captures", value_name = "DIR")]
+        output_dir: PathBuf,
+        /// Watch only; do not save the GSM pcapng (LTE/5G still write their own pcap)
+        #[arg(long = "no-write")]
+        no_write: bool,
+    },
     /// Capture to pcapng files until stopped (this is what the service runs)
     Run {
         /// Capture with several radios at once: repeat for each. A device, then settings:
@@ -772,6 +795,14 @@ fn main() -> Result<()> {
             };
             lte::run(&job)?;
         }
+        Command::Monitor {
+            gsm,
+            lte,
+            nr,
+            scan,
+            output_dir,
+            no_write,
+        } => monitor_command(gsm, lte, nr, scan, output_dir, no_write)?,
         Command::Decode {
             radio,
             freq,
@@ -1052,6 +1083,230 @@ fn run_tui(
         bail!(e);
     }
     Ok(())
+}
+
+/// Build the sources for `cellcap monitor` and run them into one dashboard.
+/// GSM sources are driven by gr-gsm (as `run`), LTE by LTESniffer; each reports
+/// into the shared model by its index, GSM sources first.
+fn monitor_command(
+    gsm: Vec<spec::Spec>,
+    lte: Vec<spec::Spec>,
+    nr: Vec<spec::Spec>,
+    scan: ScanArgs,
+    output_dir: PathBuf,
+    no_write: bool,
+) -> Result<()> {
+    if gsm.is_empty() && lte.is_empty() && nr.is_empty() {
+        bail!("give at least one source to watch: --gsm, --lte or --nr");
+    }
+    if !nr.is_empty() {
+        bail!("experimental live 5G (--nr) is not available in this build yet");
+    }
+
+    // One SDR cannot do two things at once.
+    let devices: Vec<&str> = gsm.iter().chain(&lte).map(|s| s.device.as_str()).collect();
+    for i in 0..devices.len() {
+        for j in i + 1..devices.len() {
+            if devices[i] == devices[j] {
+                bail!(
+                    "{} is used by two sources; one SDR can only do one thing at a time",
+                    devices[i]
+                );
+            }
+        }
+    }
+
+    // GSM radios, each on its own pair of UDP ports.
+    let mut gsm_ready: Vec<radio::Radio> = Vec::new();
+    for (i, spec) in gsm.iter().enumerate() {
+        let r = ready(radio::Radio {
+            device: spec.device.clone(),
+            gain: spec.gain.unwrap_or(40.0),
+            ppm: spec.ppm.unwrap_or(0),
+            port: 47290 + 10 * i as u16,
+            verbose: false,
+            antennas: spec.antennas.unwrap_or(1),
+            amp: spec.amp,
+        })
+        .with_context(|| format!("GSM radio {}", spec.device))?;
+        gsm_ready.push(r);
+    }
+
+    // LTE carriers.
+    let mut lte_mons: Vec<lte::Monitor> = Vec::new();
+    for spec in &lte {
+        let Some(&freq_hz) = spec.targets.first() else {
+            bail!(
+                "LTE source '{}' needs a frequency, e.g. \"{} freq=2645M\"",
+                spec.device,
+                spec.device
+            );
+        };
+        let rf_args = if radio::kind_of(&spec.device) == radio::Kind::Uhd {
+            uhd::rf_args("num_recv_frames=512")?
+        } else {
+            String::new()
+        };
+        lte_mons.push(lte::Monitor {
+            freq_hz,
+            antennas: spec.antennas.unwrap_or(2),
+            threads: 4,
+            gain: spec.gain,
+            rf_args,
+            output_dir: output_dir.clone(),
+        });
+    }
+
+    // Distinct names for every source, GSM then LTE.
+    let kinds: Vec<(Option<String>, radio::Kind)> = gsm
+        .iter()
+        .zip(&gsm_ready)
+        .map(|(s, r)| (s.name.clone(), r.kind()))
+        .chain(
+            lte.iter()
+                .map(|s| (s.name.clone(), radio::kind_of(&s.device))),
+        )
+        .collect();
+    let names = station_names(&kinds);
+    let (gsm_names, lte_names) = names.split_at(gsm.len());
+
+    // GSM stations (as `run` builds them, with monitor defaults).
+    let mut stations: Vec<Station> = Vec::new();
+    for ((spec, r), name) in gsm.iter().zip(gsm_ready).zip(gsm_names) {
+        stations.push(Station {
+            name: name.clone(),
+            socket: socket(r.port)?,
+            options: capture::Options {
+                targets: spec.targets.clone(),
+                bands: if spec.bands.is_empty() {
+                    scan.bands.clone()
+                } else {
+                    spec.bands.clone()
+                },
+                cells: spec.cells.unwrap_or(1),
+                plmn: spec.plmn.clone(),
+                scan_top: scan.top,
+                probe_seconds: scan.probe_seconds,
+                dwell: Duration::from_secs(10),
+                stall: Duration::from_secs(20),
+                drop_paging: false,
+                forward: None,
+            },
+            radio: r,
+        });
+    }
+
+    // The shared model lists every source, GSM then LTE.
+    let model_radios: Vec<(String, String)> = stations
+        .iter()
+        .map(|s| (s.name.clone(), s.radio.label()))
+        .chain(
+            lte_names
+                .iter()
+                .zip(&lte)
+                .map(|(n, s)| (n.clone(), s.device.clone())),
+        )
+        .collect();
+    let output = (!no_write).then(|| output_dir.display().to_string());
+    let model = Arc::new(model::Model::new(model_radios, output));
+
+    // GSM frames are written to one pcapng; LTE writes its own MAC-LTE pcap.
+    let writer = if no_write || stations.is_empty() {
+        None
+    } else {
+        let limits = pcapng::Limits {
+            rotate_after: Duration::from_secs(60 * 60),
+            rotate_bytes: 100 * 1024 * 1024,
+            max_total_bytes: 2000 * 1024 * 1024,
+        };
+        let desc =
+            |d: &str| format!("GSM broadcast and control channels from {d}, decoded by gr-gsm");
+        let interfaces = match stations.as_slice() {
+            [one] => pcapng::Interface::single(desc(&one.radio.device)),
+            many => many
+                .iter()
+                .map(|s| pcapng::Interface {
+                    name: s.name.clone(),
+                    description: desc(&s.radio.device),
+                })
+                .collect(),
+        };
+        Some(pcapng::Writer::new(&output_dir, limits, interfaces)?)
+    };
+
+    let several = stations.len() + lte_mons.len() > 1;
+    let prefix = |name: &str| {
+        if several {
+            format!("{name}: ")
+        } else {
+            String::new()
+        }
+    };
+    let gsm_prefixes: Vec<String> = gsm_names.iter().map(|n| prefix(n)).collect();
+    let lte_prefixes: Vec<String> = lte_names.iter().map(|n| prefix(n)).collect();
+    let lte_named: Vec<(String, lte::Monitor)> = lte_names.iter().cloned().zip(lte_mons).collect();
+
+    run_monitor(
+        stations,
+        lte_named,
+        writer,
+        model,
+        gsm_prefixes,
+        lte_prefixes,
+    )
+}
+
+/// Run the GSM and LTE sources on worker threads and the dashboard on this one.
+/// Like [`run_tui`] but for a mix of technologies; a source that fails is
+/// reported in the log and the others carry on.
+fn run_monitor(
+    gsm: Vec<Station>,
+    lte: Vec<(String, lte::Monitor)>,
+    writer: Option<pcapng::Writer>,
+    model: Arc<model::Model>,
+    gsm_prefixes: Vec<String>,
+    lte_prefixes: Vec<String>,
+) -> Result<()> {
+    let _stderr = tui::capture_stderr(model.clone());
+    let finished = Arc::new(AtomicBool::new(false));
+    let (done, feed) = (finished.clone(), model.clone());
+    let base = gsm.len();
+    let worker = std::thread::Builder::new()
+        .name("monitor".into())
+        .spawn(move || {
+            let writer = writer.map(std::sync::Mutex::new);
+            std::thread::scope(|scope| {
+                for (i, s) in gsm.iter().enumerate() {
+                    let output = writer.as_ref().map(|writer| capture::Output {
+                        writer,
+                        interface: i as u32,
+                    });
+                    let rep = capture::Reporter::Tui(feed.clone(), i, gsm_prefixes[i].clone());
+                    scope.spawn(move || {
+                        if let Err(e) = capture::run(&s.radio, &s.socket, output, rep, &s.options) {
+                            eprintln!("warning: {}: {e:#}; the other sources continue", s.name);
+                        }
+                    });
+                }
+                for (j, (name, mon)) in lte.iter().enumerate() {
+                    let idx = base + j;
+                    let m = feed.clone();
+                    let pfx = lte_prefixes[j].clone();
+                    scope.spawn(move || {
+                        if let Err(e) = lte::monitor(mon, m, idx, &pfx) {
+                            eprintln!("warning: {name}: {e:#}; the other sources continue");
+                        }
+                    });
+                }
+            });
+            if let Some(w) = writer {
+                let _ = w.into_inner().unwrap_or_else(|e| e.into_inner()).close();
+            }
+            done.store(true, Ordering::Relaxed);
+        })?;
+    let drawn = tui::run(model, finished);
+    let _ = worker.join();
+    drawn
 }
 
 #[cfg(test)]

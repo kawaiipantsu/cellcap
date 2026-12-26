@@ -53,6 +53,7 @@ and terminal (your terminal's own colours). `F2` also switches to Nerd Font icon
 - **Decodes dedicated channels** (`decode`): SDCCH/TCH, with optional A5 decryption given the key.
 - **Surveys 3G, 4G and 5G** (`survey`): lists the cells on air by their synchronisation signals.
 - **Captures LTE** (`lte`): the 4G downlink into a MAC-LTE pcap for Wireshark.
+- **Monitors GSM and LTE together** (`monitor`): one live dashboard, each SDR on its own technology.
 - **Reads the SIM** (`extract-kc`, `sim-info`, `audit-sim`) over a serial modem or PC/SC.
 - **Reads a capture back** (`inspect`) and **checks the host** (`check`) — no SDR needed.
 
@@ -67,6 +68,7 @@ The GSM demodulation is done by [gr-gsm](https://github.com/ptrkrysik/gr-gsm) an
 | `cellcap check` | Preflight checklist: required tools and an SDR, with ✓/✗ per item. |
 | `cellcap scan` | Find GSM cells and print a table. |
 | `cellcap run` | Capture GSM broadcast/control channels to pcapng (the service runs this). |
+| `cellcap monitor` | Watch GSM and LTE traffic together, live, with one SDR per technology. |
 | `cellcap survey` | List the 3G, 4G and 5G cells on air (USRP or HackRF). |
 | `cellcap lte` | Capture the LTE (4G) downlink to a Wireshark MAC-LTE pcap. |
 | `cellcap decode` | Decode a dedicated/ciphered channel (SDCCH, TCH) from the SDR or a recording. |
@@ -293,6 +295,35 @@ LTESniffer is third-party GPL tooling kept out of this repo; build it with
 `tools/build-ltesniffer.sh` (or the readiness notes shipped alongside it), then install it to
 `/usr/local/bin` or point `CELLCAP_LTESNIFFER` at it. `cellcap check` reports whether it and the
 B210 FPGA image are present.
+
+### Watch GSM and LTE together, live — `cellcap monitor`
+
+One dashboard, several technologies at once. `monitor` runs each source on its own SDR and merges
+everything it decodes into one live feed, tagged by technology (a `TECH` column) and radio.
+
+```bash
+# HackRF on GSM, USRP on an LTE carrier — both live in one screen:
+cellcap monitor --gsm "hackrf=0 ppm=-10 arfcn=7,11" --lte "uhd freq=2645M gain=60"
+
+# Scan for the GSM cells instead of naming them, and keep the files:
+cellcap monitor --gsm "hackrf=0 cells=2" --lte "uhd freq=806M" --output-dir .
+```
+
+- `--gsm "SPEC"` is a GSM radio, exactly as `run --radio` (device then `arfcn`/`cells`/`gain`/`ppm`/…).
+- `--lte "SPEC"` is an LTE carrier: a device and a `freq=` (e.g. `uhd freq=2645M gain=60 antennas=2`).
+  cellcap drives LTESniffer, shows the cell it locks onto (PCI, bandwidth), a once-a-second count of
+  active handsets, and the decoded control-plane messages (SIB — with the operator — paging, RRC)
+  read back from the MAC-LTE pcap with `tshark`. Payload is ciphered and never shown.
+- Repeat a flag for several of a kind. One SDR can only do one thing at a time, so GSM and LTE
+  together need one SDR each (the LTE one is best on the USRP, which has the bandwidth).
+- In the dashboard, `/` filters the feed — `/lte` or `/gsm` to watch one technology, `/paging`, an
+  operator name, and so on. GSM frames are saved to the shared pcapng; LTE writes its own MAC-LTE
+  pcap (see [Capture LTE](#capture-lte--cellcap-lte) for reading it in Wireshark).
+
+LTE cells appear in the feed and on the **Radios** tab, not the GSM-shaped **Cells** tab.
+Experimental live 5G (`--nr`) is being added; 3G cannot be decoded live (use `survey`).
+
+<p align="center"><img src="docs/img/ui-monitor.png" alt="GSM and LTE monitored together" width="860"></p>
 
 ### Decode dedicated / ciphered channels — `cellcap decode`
 

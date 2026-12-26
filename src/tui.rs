@@ -7,7 +7,7 @@
 //! [`crate::widgets`].
 
 use crate::live::Tone;
-use crate::model::{CellStat, FeedLine, Level, Model, Phase, RadioState, Snapshot};
+use crate::model::{CellStat, FeedLine, Level, Model, Phase, RadioState, Snapshot, Tech};
 use crate::theme::Settings;
 use crate::widgets::*;
 use crate::{e212, freq, inspect, request_rescan, request_stop, stopping};
@@ -524,6 +524,17 @@ fn tone_color(look: &Look, tone: Tone) -> Color {
     }
 }
 
+/// The colour that stands for each technology in the feed's TECH column.
+fn tech_color(look: &Look, tech: Tech) -> Color {
+    let t = &look.theme;
+    match tech {
+        Tech::Gsm => t.accent,
+        Tech::Umts => t.info,
+        Tech::Lte => t.accent2,
+        Tech::Nr => t.ok,
+    }
+}
+
 /// The colour that stands for a radio throughout.
 fn radio_color(look: &Look, radio: usize) -> Color {
     let t = &look.theme;
@@ -910,21 +921,41 @@ fn row_style(look: &Look, selected: bool) -> Style {
     }
 }
 
-fn feed_line(look: &Look, l: &FeedLine, radios: &[RadioState]) -> Line<'static> {
+fn feed_line(
+    look: &Look,
+    l: &FeedLine,
+    show_radio: bool,
+    show_tech: bool,
+    radios: &[RadioState],
+) -> Line<'static> {
     let t = &look.theme;
     let mut v = vec![Span::styled(format!("{}  ", l.time), s(t.dim))];
     // Which radio heard it matters only when there are several.
-    if let (true, Some(r)) = (radios.len() > 1, radios.get(l.radio)) {
+    if show_radio {
+        let name = radios.get(l.radio).map_or("", |r| r.name.as_str());
         v.push(Span::styled(
-            format!("{:<9}", truncate(&r.name, 8)),
+            format!("{:<9}", truncate(name, 8)),
             s(radio_color(look, l.radio)),
         ));
     }
+    if show_tech {
+        v.push(Span::styled(
+            format!("{:<5}", l.tech.label()),
+            s(tech_color(look, l.tech)),
+        ));
+    }
+    let (sig_txt, sig_col) = match l.dbm {
+        Some(d) => (format!("{d:>4}"), signal(look, d).1),
+        None => ("   -".to_string(), t.dim),
+    };
     v.extend([
-        Span::styled(format!("{:>5}  ", l.arfcn), s(t.fg)),
-        Span::styled(format!("{:>4}  ", l.dbm), s(signal(look, l.dbm).1)),
-        Span::styled(format!("{:<13} ", inspect::channel_name(l.chan)), s(t.dim)),
-        Span::styled(format!("{:<26} ", l.label), s(tone_color(look, l.tone))),
+        Span::styled(format!("{:>5}  ", truncate(&l.ident, 5)), s(t.fg)),
+        Span::styled(format!("{sig_txt}  "), s(sig_col)),
+        Span::styled(format!("{:<13} ", truncate(&l.channel, 13)), s(t.dim)),
+        Span::styled(
+            format!("{:<26} ", truncate(&l.label, 26)),
+            s(tone_color(look, l.tone)),
+        ),
         Span::styled(l.detail.clone(), s(t.fg)),
     ]);
     Line::from(v)
@@ -937,8 +968,9 @@ fn matches(l: &FeedLine, radios: &[RadioState], needle: &str) -> bool {
         l.label.as_str(),
         l.detail.as_str(),
         radio,
-        &l.arfcn.to_string(),
-        &inspect::channel_name(l.chan),
+        l.ident.as_str(),
+        l.channel.as_str(),
+        l.tech.label(),
     ]
     .iter()
     .any(|s| s.to_lowercase().contains(needle))
@@ -967,15 +999,14 @@ fn live_tab(f: &mut Frame, app: &mut App, snap: &Snapshot, area: Rect) {
         }
     );
     let inner = framed(f, look, &title, area);
-    let radio = if snap.radios.len() > 1 {
-        "RADIO    "
-    } else {
-        ""
-    };
+    let show_radio = snap.radios.len() > 1;
+    let show_tech = snap.radios.iter().any(|r| r.tech != Tech::Gsm);
+    let radio = if show_radio { "RADIO    " } else { "" };
+    let tech = if show_tech { "TECH " } else { "" };
     let mut lines = vec![Line::from(Span::styled(
         format!(
-            "{:<14}{radio}{:>5}  {:>4}  {:<13} {:<26} DETAIL",
-            "TIME", "ARFCN", "dBm", "CHANNEL", "MESSAGE"
+            "{:<14}{radio}{tech}{:>5}  {:>4}  {:<13} {:<26} DETAIL",
+            "TIME", "ID", "dBm", "CHANNEL", "MESSAGE"
         ),
         bold(t.dim),
     ))];
@@ -989,7 +1020,7 @@ fn live_tab(f: &mut Frame, app: &mut App, snap: &Snapshot, area: Rect) {
         feed.iter()
             .skip(top)
             .take(height)
-            .map(|l| feed_line(look, l, &snap.radios)),
+            .map(|l| feed_line(look, l, show_radio, show_tech, &snap.radios)),
     );
     f.render_widget(Paragraph::new(lines), inner);
 }
